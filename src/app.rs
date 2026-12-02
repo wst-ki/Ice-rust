@@ -285,7 +285,30 @@ impl AppController {
             Vec::new()
         } else {
             let mut items_cap = capture::capture_items_once(&target_items, scale, thickness);
-            let ok_cnt = items_cap.iter().filter(|c| c.image.is_some()).count();
+            let mut ok_cnt = items_cap.iter().filter(|c| c.image.is_some()).count();
+            let mut non_empty = capture::count_non_empty(&items_cap);
+
+            // macOS 26 may drop backing pixels for offscreen (x < 0) menu bar windows right after
+            // a Space/wallpaper switch. If every captured image came back blank transparent, briefly
+            // wake the menu bar items onscreen (~45ms), re-capture a single frame, and immediately re-hide.
+            if ok_cnt > 0 && non_empty == 0 && self.hiding_active.get() && !self.layout_edit_mode.get() {
+                cgs::log_line(
+                    "capture returned 0 non-empty offscreen items; briefly waking menu bar to re-capture",
+                );
+                self.hiding_active.set(false);
+                self.apply_hidden_divider_state();
+                thread::sleep(Duration::from_millis(50));
+                items_cap = capture::capture_items_once(&target_items, scale, thickness);
+                ok_cnt = items_cap.iter().filter(|c| c.image.is_some()).count();
+                non_empty = capture::count_non_empty(&items_cap);
+                self.hiding_active.set(true);
+                self.apply_hidden_divider_state();
+                cgs::log_line(&format!(
+                    "re-capture after wake: ok={ok_cnt}/{} non_empty={non_empty}",
+                    items_cap.len()
+                ));
+            }
+
             if ok_cnt == 0 {
                 status_msg = Some("抓图返回为空 · 请在「录屏与系统录音」重新勾选 IceRust 后重启");
                 let weak_for_perm = Rc::downgrade(self);
@@ -503,7 +526,30 @@ impl AppController {
             self.hidden_span(),
         );
         let auto_invert = self.config.borrow().appearance.auto_invert_dark_icons;
-        settings::capture_layout_snapshot(self.mtm, &part.visible, &part.hidden, auto_invert)
+        let snap =
+            settings::capture_layout_snapshot(self.mtm, &part.visible, &part.hidden, auto_invert);
+
+        if snap.screen_perm
+            && !part.hidden.is_empty()
+            && capture::count_non_empty(&snap.hidden) == 0
+            && self.hiding_active.get()
+            && !self.layout_edit_mode.get()
+        {
+            cgs::log_line("layout snapshot got 0 non-empty hidden items; briefly waking menu bar");
+            self.hiding_active.set(false);
+            self.apply_hidden_divider_state();
+            thread::sleep(Duration::from_millis(50));
+            let woken = settings::capture_layout_snapshot(
+                self.mtm,
+                &part.visible,
+                &part.hidden,
+                auto_invert,
+            );
+            self.hiding_active.set(true);
+            self.apply_hidden_divider_state();
+            return woken;
+        }
+        snap
     }
 
     pub fn reorder_menu_bar_item(
@@ -853,9 +899,21 @@ define_class!(
                     NSTimer::scheduledTimerWithTimeInterval_repeats_block(13.0, false, &quit_blk)
                 };
             } else if open_settings {
-                ctrl.open_settings();
+                let ctrl_s = ctrl.clone();
+                let blk = RcBlock::new(move |_t: std::ptr::NonNull<NSTimer>| {
+                    ctrl_s.open_settings();
+                });
+                let _t = unsafe {
+                    NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.25, false, &blk)
+                };
             } else if demo_mode {
-                ctrl.show_ice_bar(true);
+                let ctrl_d = ctrl.clone();
+                let blk = RcBlock::new(move |_t: std::ptr::NonNull<NSTimer>| {
+                    ctrl_d.show_ice_bar(true);
+                });
+                let _t = unsafe {
+                    NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.25, false, &blk)
+                };
             }
             *self.ivars().controller.borrow_mut() = Some(ctrl);
         }

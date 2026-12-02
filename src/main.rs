@@ -105,6 +105,10 @@ fn main() {
         return;
     }
 
+    if args.iter().any(|a| a == "--diag-capture") {
+        capture::diagnose_all_menu_bar_windows();
+        return;
+    }
     if args.iter().any(|a| a == "--request-screen-perm") {
         cgs::run_screen_capture_permission_helper();
         return;

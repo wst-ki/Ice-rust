@@ -1,14 +1,33 @@
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::{Mutex, OnceLock};
 
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
-    CGBitmapContextCreateImage, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo,
-    CGImageByteOrderInfo, CGWindowID, CGWindowImageOption,
+    CGBitmapContextCreateImage, CGBitmapContextGetData, CGColorSpace, CGContext, CGImage,
+    CGImageAlphaInfo, CGImageByteOrderInfo, CGWindowID, CGWindowImageOption,
 };
 
 use crate::cgs;
 use crate::menu_bar::MenuBarItem;
+
+#[derive(Clone)]
+struct CachedRgba {
+    width: usize,
+    height: usize,
+    pixels: Vec<u8>,
+    point_size: CGSize,
+}
+
+/// Ultra-lightweight CPU-only fallback store of the last known non-empty pixels per menu bar
+/// window ID (~15 KB/icon, ~220 KB total, zero retained CGImage/IOSurface, pruned on every open).
+/// Used ONLY when macOS 26 temporarily returns a blank transparent surface (e.g. fullscreen Space
+/// transition or offscreen window eviction).
+fn fallback_store() -> &'static Mutex<HashMap<CGWindowID, CachedRgba>> {
+    static STORE: OnceLock<Mutex<HashMap<CGWindowID, CachedRgba>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
@@ -90,8 +109,11 @@ pub fn capture_items_once(
             w > 0.0 && (w - expected_w).abs() <= 4.0
         });
 
+        let mut used_composite = false;
         if composite_ok {
             let comp = composite.expect("checked Some");
+            let mut candidate: Vec<Option<CFRetained<CGImage>>> = vec![None; items.len()];
+            let mut non_empty = 0usize;
             for &(idx, _, frame) in &live_frames {
                 let crop = CGRect::new(
                     CGPoint::new(
@@ -100,23 +122,41 @@ pub fn capture_items_once(
                     ),
                     CGSize::new(frame.size.width * scale, frame.size.height * scale),
                 );
-                images[idx] = CGImage::with_image_in_rect(Some(&comp), crop);
+                if let Some(sub) = CGImage::with_image_in_rect(Some(&comp), crop) {
+                    if image_has_visible_pixels(&sub) {
+                        non_empty += 1;
+                    }
+                    candidate[idx] = Some(sub);
+                }
             }
-            cgs::log_line(&format!(
-                "capture composite ok: {} windows, union_w={:.0}",
-                live_frames.len(),
-                u_rect.size.width
-            ));
+            if non_empty > 0 {
+                images = candidate;
+                used_composite = true;
+                cgs::log_line(&format!(
+                    "capture composite ok: {}/{} non-empty (total={} union_w={:.0} img={}x{})",
+                    non_empty,
+                    live_frames.len(),
+                    live_frames.len(),
+                    u_rect.size.width,
+                    CGImage::width(Some(&comp)),
+                    CGImage::height(Some(&comp)),
+                ));
+            } else {
+                cgs::log_line(&format!(
+                    "capture composite returned BLANK transparent image (0/{} non-empty, img={}x{}); falling back to per-window",
+                    live_frames.len(),
+                    CGImage::width(Some(&comp)),
+                    CGImage::height(Some(&comp)),
+                ));
+            }
             // `comp` is dropped here; cropped sub-images are dropped as soon as Ice Bar closes.
-        } else {
-            // Fallback: capture each window individually (handles offscreen/multi-display edge cases).
-            let comp_w = composite
-                .as_ref()
-                .map(|img| CGImage::width(Some(img)))
-                .unwrap_or(0);
-            drop(composite);
+        }
+
+        if !used_composite {
+            // Fallback: capture each window individually (handles offscreen/multi-display & blank composite).
             let default_h_px = status_bar_thickness * scale;
             let mut per_win_ok = 0usize;
+            let mut per_win_non_empty = 0usize;
             for &(idx, wid, frame) in &live_frames {
                 let Some(img) = cgs::capture_windows_image(&[wid], cgs::cg_rect_null(), option)
                 else {
@@ -128,7 +168,7 @@ pub fn capture_items_once(
                     continue;
                 }
                 per_win_ok += 1;
-                if img_h > default_h_px + 2.0 {
+                let final_img = if img_h > default_h_px + 2.0 {
                     let y = (img_h / 2.0 - default_h_px / 2.0).max(0.0);
                     let crop = CGRect::new(
                         CGPoint::new(0.0, y),
@@ -137,43 +177,99 @@ pub fn capture_items_once(
                             default_h_px.min(img_h - y),
                         ),
                     );
-                    images[idx] = CGImage::with_image_in_rect(Some(&img), crop).or(Some(img));
+                    CGImage::with_image_in_rect(Some(&img), crop).unwrap_or(img)
                 } else {
-                    images[idx] = Some(img);
+                    img
+                };
+                if image_has_visible_pixels(&final_img) {
+                    per_win_non_empty += 1;
                 }
+                images[idx] = Some(final_img);
             }
             cgs::log_line(&format!(
-                "capture fallback per-window: {}/{} ok (composite_w={} expected_w={:.0})",
+                "capture fallback per-window: {}/{} ok, {}/{} non-empty (expected_w={:.0})",
                 per_win_ok,
                 live_frames.len(),
-                comp_w,
+                per_win_non_empty,
+                live_frames.len(),
                 expected_w
             ));
         }
     }
 
-    items
-        .iter()
-        .cloned()
-        .zip(images)
-        .map(|(item, image)| {
-            let point_size = match &image {
-                Some(img) => CGSize::new(
-                    CGImage::width(Some(img)) as f64 / scale,
-                    CGImage::height(Some(img)) as f64 / scale,
-                ),
-                None => CGSize::new(
-                    item.frame.size.width.clamp(18.0, 40.0),
-                    status_bar_thickness.max(22.0),
-                ),
-            };
-            CapturedItem {
-                item,
-                image,
-                point_size,
+    let active_wids: HashSet<CGWindowID> = items.iter().map(|i| i.window_id).collect();
+    let mut reused_fallback = 0usize;
+    let mut out = Vec::with_capacity(items.len());
+
+    {
+        let mut store = fallback_store().lock().unwrap_or_else(|e| e.into_inner());
+        for (item, maybe_img) in items.iter().cloned().zip(images) {
+            let live_buf = maybe_img.as_deref().and_then(rasterize_rgba8);
+            let live_non_empty = live_buf
+                .as_ref()
+                .is_some_and(|b| b.pixels.chunks_exact(4).any(|px| px[3] >= 12));
+
+            if live_non_empty {
+                let buf = live_buf.expect("checked");
+                let pt = CGSize::new(buf.width as f64 / scale, buf.height as f64 / scale);
+                store.insert(
+                    item.window_id,
+                    CachedRgba {
+                        width: buf.width,
+                        height: buf.height,
+                        pixels: buf.pixels,
+                        point_size: pt,
+                    },
+                );
+                out.push(CapturedItem {
+                    item,
+                    image: maybe_img,
+                    point_size: pt,
+                });
+            } else if let Some(cached) = store.get(&item.window_id) {
+                reused_fallback += 1;
+                let restored = image_from_rgba8(&RgbaBuffer {
+                    width: cached.width,
+                    height: cached.height,
+                    pixels: cached.pixels.clone(),
+                });
+                out.push(CapturedItem {
+                    item,
+                    image: restored,
+                    point_size: cached.point_size,
+                });
+            } else {
+                let point_size = match &maybe_img {
+                    Some(img) => CGSize::new(
+                        CGImage::width(Some(img)) as f64 / scale,
+                        CGImage::height(Some(img)) as f64 / scale,
+                    ),
+                    None => CGSize::new(
+                        item.frame.size.width.clamp(18.0, 40.0),
+                        status_bar_thickness.max(22.0),
+                    ),
+                };
+                out.push(CapturedItem {
+                    item,
+                    image: maybe_img,
+                    point_size,
+                });
             }
-        })
-        .collect()
+        }
+        // Prune stale window IDs if store ever grows past active items + small margin.
+        if store.len() > 48 {
+            store.retain(|wid, _| active_wids.contains(wid));
+        }
+    }
+
+    if reused_fallback > 0 {
+        cgs::log_line(&format!(
+            "capture restored {reused_fallback}/{} blank items from lightweight CPU snapshot",
+            out.len()
+        ));
+    }
+
+    out
 }
 
 struct RgbaBuffer {
@@ -218,13 +314,75 @@ fn rasterize_rgba8(img: &CGImage) -> Option<RgbaBuffer> {
     })
 }
 
+#[allow(deprecated)]
+pub fn diagnose_all_menu_bar_windows() {
+    use objc2_core_graphics::{CGWindowListCreateImage, CGWindowListOption};
+    cgs::log_line("=== DIAG CAPTURE START ===");
+    let items = crate::menu_bar::list_menu_bar_items(false, true);
+    let option = CGWindowImageOption::BoundsIgnoreFraming | CGWindowImageOption::BestResolution;
+    for item in &items {
+        let f = item.frame;
+        let img1 = cgs::capture_windows_image(&[item.window_id], cgs::cg_rect_null(), option);
+        let (s1, px1) = summarize_img(img1.as_deref());
+        #[allow(deprecated)]
+        let img2 = CGWindowListCreateImage(
+            cgs::cg_rect_null(),
+            CGWindowListOption::OptionIncludingWindow,
+            item.window_id,
+            option,
+        );
+        let (s2, px2) = summarize_img(img2.as_deref());
+        cgs::log_line(&format!(
+            "diag wid={:<6} x={:<6.0} w={:<5.0} on={} title={:?} | fromArray={} (nz={}) | single={} (nz={})",
+            item.window_id,
+            f.origin.x,
+            f.size.width,
+            item.is_on_screen,
+            item.title.as_deref().unwrap_or(""),
+            s1,
+            px1,
+            s2,
+            px2,
+        ));
+    }
+    cgs::log_line("=== DIAG CAPTURE END ===");
+}
+
+fn summarize_img(img: Option<&CGImage>) -> (String, usize) {
+    let Some(img) = img else {
+        return ("None".to_string(), 0);
+    };
+    let w = CGImage::width(Some(img));
+    let h = CGImage::height(Some(img));
+    let nz = rasterize_rgba8(img)
+        .map(|b| b.pixels.chunks_exact(4).filter(|p| p[3] >= 12).count())
+        .unwrap_or(0);
+    (format!("{w}x{h}"), nz)
+}
+
+pub fn count_non_empty(items: &[CapturedItem]) -> usize {
+    items
+        .iter()
+        .filter(|c| c.image.as_deref().is_some_and(image_has_visible_pixels))
+        .count()
+}
+
+fn image_has_visible_pixels(img: &CGImage) -> bool {
+    let Some(buf) = rasterize_rgba8(img) else {
+        return false;
+    };
+    buf.pixels.chunks_exact(4).any(|px| px[3] >= 12)
+}
+
+/// Builds an independent CGImage backed by CoreGraphics-owned memory (passing NULL data to
+/// CGBitmapContextCreate) so dropping `RgbaBuffer` never causes a use-after-free or blank black image.
 fn image_from_rgba8(buf: &RgbaBuffer) -> Option<CFRetained<CGImage>> {
     let space = CGColorSpace::new_device_rgb()?;
     let bitmap_info = CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
     let bytes_per_row = buf.width * 4;
     let raw_ctx = unsafe {
         CGBitmapContextCreate(
-            buf.pixels.as_ptr() as *mut c_void,
+            std::ptr::null_mut(),
             buf.width,
             buf.height,
             8,
@@ -234,6 +392,13 @@ fn image_from_rgba8(buf: &RgbaBuffer) -> Option<CFRetained<CGImage>> {
         )
     };
     let ctx = unsafe { CFRetained::from_raw(NonNull::new(raw_ctx)?) };
+    let dst = CGBitmapContextGetData(Some(&ctx)).cast::<u8>();
+    if dst.is_null() {
+        return None;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(buf.pixels.as_ptr(), dst, buf.pixels.len());
+    }
     CGBitmapContextCreateImage(Some(&ctx))
 }
 
@@ -270,6 +435,10 @@ pub fn adapt_dark_icons_for_dark_pill(captured: &mut [CapturedItem]) {
     }
 
     if neutral_weight_sum < 1.0 {
+        cgs::log_line(&format!(
+            "dark-pill adapt: skipped (neutral_weight={neutral_weight_sum:.2}, items={})",
+            captured.len()
+        ));
         return;
     }
     let avg_luma = neutral_luma_sum / neutral_weight_sum;
