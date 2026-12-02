@@ -643,20 +643,7 @@ impl LayoutBoardView {
                 iv.setImageScaling(NSImageScaling::ScaleProportionallyDown);
                 tile_view.addSubview(&iv);
             } else {
-                let dot = make_label(
-                    mtm,
-                    "•",
-                    14.0,
-                    true,
-                    NSColor::colorWithSRGBRed_green_blue_alpha(0.85, 0.85, 0.9, 0.75),
-                );
-                dot.sizeToFit();
-                let ds = dot.frame().size;
-                dot.setFrameOrigin(NSPoint::new(
-                    (tile_w - ds.width) / 2.0,
-                    (row_h - ds.height) / 2.0,
-                ));
-                tile_view.addSubview(&dot);
+                render_native_fallback_into_tile(mtm, &tile_view, &cap.item, tile_w, row_h);
             }
 
             self.addSubview(&tile_view);
@@ -672,6 +659,86 @@ impl LayoutBoardView {
 
         slot_rect
     }
+}
+
+fn render_native_fallback_into_tile(
+    mtm: MainThreadMarker,
+    tile_view: &NSView,
+    item: &MenuBarItem,
+    tile_w: f64,
+    row_h: f64,
+) {
+    let title = item.title.as_deref().unwrap_or("");
+    let symbol_name = if title == "BentoBox" || title.starts_with("BentoBox-") {
+        Some("switch.2")
+    } else if title == "WiFi" {
+        Some("wifi")
+    } else if title == "NowPlaying" {
+        Some("play.circle")
+    } else if title == "FocusModes" {
+        Some("moon.fill")
+    } else if title == "Siri" {
+        Some("sparkles")
+    } else {
+        None
+    };
+
+    if let Some(sym) = symbol_name {
+        if let Some(img) =
+            NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(sym), None)
+        {
+            img.setTemplate(true);
+            let iv = NSImageView::initWithFrame(
+                NSImageView::alloc(mtm),
+                NSRect::new(
+                    NSPoint::new((tile_w - 18.0) / 2.0, (row_h - 18.0) / 2.0),
+                    NSSize::new(18.0, 18.0),
+                ),
+            );
+            iv.setImage(Some(&img));
+            iv.setContentTintColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                0.94, 0.94, 0.97, 0.95,
+            )));
+            iv.setImageScaling(NSImageScaling::ScaleProportionallyDown);
+            tile_view.addSubview(&iv);
+            return;
+        }
+    }
+
+    let text = if title == "Clock" {
+        current_clock_label()
+    } else if !item.display_name.is_empty() && item.display_name != "菜单栏应用" {
+        item.display_name.clone()
+    } else {
+        "•".to_string()
+    };
+
+    let lbl = make_label(
+        mtm,
+        &text,
+        if title == "Clock" { 12.0 } else { 11.0 },
+        title == "Clock",
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.94, 0.94, 0.97, 0.95),
+    );
+    lbl.sizeToFit();
+    let ls = lbl.frame().size;
+    let w = ls.width.min(tile_w - 8.0).max(12.0);
+    lbl.setFrame(NSRect::new(
+        NSPoint::new(((tile_w - w) / 2.0).max(4.0), ((row_h - ls.height) / 2.0).round()),
+        NSSize::new(w, ls.height),
+    ));
+    tile_view.addSubview(&lbl);
+}
+
+fn current_clock_label() -> String {
+    let out = Command::new("date").arg("+%m月%d日 %H:%M").output();
+    if let Ok(o) = out {
+        let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    "时钟".to_string()
 }
 
 fn make_drag_ghost(mtm: MainThreadMarker, tile: &PlacedTile) -> Retained<NSView> {

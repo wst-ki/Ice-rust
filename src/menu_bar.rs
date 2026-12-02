@@ -31,7 +31,9 @@ impl MenuBarItem {
 
     pub fn is_movable(&self) -> bool {
         if let (Some(bid), Some(title)) = (self.bundle_id.as_deref(), self.title.as_deref()) {
-            if bid == "com.apple.controlcenter" && matches!(title, "Clock" | "BentoBox") {
+            if bid == "com.apple.controlcenter"
+                && (title == "Clock" || title == "BentoBox" || title.starts_with("BentoBox-"))
+            {
                 return false;
             }
             if bid == "com.apple.systemuiserver" && title == "Siri" {
@@ -91,7 +93,7 @@ fn resolve_display_name(
         if bid == "com.apple.controlcenter" {
             return match t {
                 "AccessibilityShortcuts" => "Accessibility Shortcuts".to_string(),
-                "BentoBox" => best.to_string(),
+                t if t == "BentoBox" || t.starts_with("BentoBox-") => "控制中心".to_string(),
                 "Clock" => "时钟".to_string(),
                 "FocusModes" => "Focus".to_string(),
                 "KeyboardBrightness" => "Keyboard Brightness".to_string(),

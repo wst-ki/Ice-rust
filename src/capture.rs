@@ -239,19 +239,15 @@ pub fn capture_items_once(
                     point_size: cached.point_size,
                 });
             } else {
-                let point_size = match &maybe_img {
-                    Some(img) => CGSize::new(
-                        CGImage::width(Some(img)) as f64 / scale,
-                        CGImage::height(Some(img)) as f64 / scale,
-                    ),
-                    None => CGSize::new(
-                        item.frame.size.width.clamp(18.0, 40.0),
-                        status_bar_thickness.max(22.0),
-                    ),
-                };
+                // Never pass an all-transparent blank CGImage through as `Some`, so the UI can
+                // render a crisp native symbol/label fallback (e.g. Control Center / Clock in fullscreen).
+                let point_size = CGSize::new(
+                    item.frame.size.width.clamp(22.0, 160.0),
+                    status_bar_thickness.max(22.0),
+                );
                 out.push(CapturedItem {
                     item,
-                    image: maybe_img,
+                    image: None,
                     point_size,
                 });
             }
