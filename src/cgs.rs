@@ -60,6 +60,7 @@ unsafe extern "C" {
         out_rect: *mut CGRect,
     ) -> i32;
     fn CGSGetActiveSpace(cid: CgsConnectionId) -> CgsSpaceId;
+    fn CGSSpaceGetType(cid: CgsConnectionId, sid: CgsSpaceId) -> u32;
     fn CGSCopySpacesForWindows(
         cid: CgsConnectionId,
         mask: u32,
@@ -129,6 +130,14 @@ pub fn main_connection_id() -> CgsConnectionId {
 
 pub fn active_space_id() -> CgsSpaceId {
     unsafe { CGSGetActiveSpace(main_connection_id()) }
+}
+
+/// Returns true when the currently active macOS Space is a fullscreen app Space (`CGSSpaceType == 4`),
+/// where macOS hides the menu bar and stops rendering status item backing surfaces while hidden.
+pub fn is_active_space_fullscreen() -> bool {
+    let cid = main_connection_id();
+    let sid = unsafe { CGSGetActiveSpace(cid) };
+    unsafe { CGSSpaceGetType(cid, sid) == 4 }
 }
 
 pub fn status_window_level() -> i32 {

@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::fs;
+use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::{Mutex, OnceLock};
 
@@ -20,13 +22,88 @@ struct CachedRgba {
     point_size: CGSize,
 }
 
+const CACHE_MAGIC: &[u8; 8] = b"ICERUST1";
+
+fn disk_cache_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join("Library/Caches/dev.wstki.IceRust/icons.bin"))
+}
+
+fn load_disk_cache() -> HashMap<CGWindowID, CachedRgba> {
+    let mut map = HashMap::new();
+    let Some(path) = disk_cache_path() else {
+        return map;
+    };
+    let Ok(bytes) = fs::read(path) else {
+        return map;
+    };
+    if bytes.len() < 12 || &bytes[0..8] != CACHE_MAGIC {
+        return map;
+    }
+    let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap_or([0; 4])) as usize;
+    let mut off = 12usize;
+    for _ in 0..count.min(64) {
+        if off + 28 > bytes.len() {
+            break;
+        }
+        let wid = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        let w = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap()) as usize;
+        let h = u32::from_le_bytes(bytes[off + 8..off + 12].try_into().unwrap()) as usize;
+        let pt_w = f64::from_le_bytes(bytes[off + 12..off + 20].try_into().unwrap());
+        let pt_h = f64::from_le_bytes(bytes[off + 20..off + 28].try_into().unwrap());
+        off += 28;
+        let px_len = w.saturating_mul(h).saturating_mul(4);
+        if w == 0 || h == 0 || px_len > 2_000_000 || off + px_len > bytes.len() {
+            break;
+        }
+        map.insert(
+            wid,
+            CachedRgba {
+                width: w,
+                height: h,
+                pixels: bytes[off..off + px_len].to_vec(),
+                point_size: CGSize::new(pt_w, pt_h),
+            },
+        );
+        off += px_len;
+    }
+    map
+}
+
+fn save_disk_cache(map: &HashMap<CGWindowID, CachedRgba>) {
+    let Some(path) = disk_cache_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut out = Vec::with_capacity(12 + map.len() * 18_000);
+    out.extend_from_slice(CACHE_MAGIC);
+    out.extend_from_slice(&(map.len() as u32).to_le_bytes());
+    for (&wid, entry) in map {
+        out.extend_from_slice(&wid.to_le_bytes());
+        out.extend_from_slice(&(entry.width as u32).to_le_bytes());
+        out.extend_from_slice(&(entry.height as u32).to_le_bytes());
+        out.extend_from_slice(&entry.point_size.width.to_le_bytes());
+        out.extend_from_slice(&entry.point_size.height.to_le_bytes());
+        out.extend_from_slice(&entry.pixels);
+    }
+    let _ = fs::write(path, out);
+}
+
 /// Ultra-lightweight CPU-only fallback store of the last known non-empty pixels per menu bar
-/// window ID (~15 KB/icon, ~220 KB total, zero retained CGImage/IOSurface, pruned on every open).
-/// Used ONLY when macOS 26 temporarily returns a blank transparent surface (e.g. fullscreen Space
-/// transition or offscreen window eviction).
+/// window ID (~15 KB/icon, ~220 KB total, zero retained CGImage/IOSurface, persisted to Caches
+/// so even cold launches inside a fullscreen Space render crisp icons immediately).
 fn fallback_store() -> &'static Mutex<HashMap<CGWindowID, CachedRgba>> {
     static STORE: OnceLock<Mutex<HashMap<CGWindowID, CachedRgba>>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(HashMap::new()))
+    STORE.get_or_init(|| Mutex::new(load_disk_cache()))
+}
+
+pub fn has_cached_icons() -> bool {
+    !fallback_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty()
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -199,6 +276,7 @@ pub fn capture_items_once(
 
     let active_wids: HashSet<CGWindowID> = items.iter().map(|i| i.window_id).collect();
     let mut reused_fallback = 0usize;
+    let mut updated_any = false;
     let mut out = Vec::with_capacity(items.len());
 
     {
@@ -221,6 +299,7 @@ pub fn capture_items_once(
                         point_size: pt,
                     },
                 );
+                updated_any = true;
                 out.push(CapturedItem {
                     item,
                     image: maybe_img,
@@ -255,6 +334,9 @@ pub fn capture_items_once(
         // Prune stale window IDs if store ever grows past active items + small margin.
         if store.len() > 48 {
             store.retain(|wid, _| active_wids.contains(wid));
+        }
+        if updated_any {
+            save_disk_cache(&store);
         }
     }
 

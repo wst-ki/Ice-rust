@@ -491,6 +491,7 @@ impl LayoutBoardView {
         self.addSubview(&hid_hdr);
         y += 24.0;
 
+        let hidden_missing_imgs = snapshot.hidden.iter().filter(|c| c.image.is_none()).count();
         let hid_rect = self.build_section_slot(
             mtm,
             LayoutSection::Hidden,
@@ -505,6 +506,8 @@ impl LayoutBoardView {
         // Permission & status line
         let default_status = if !snapshot.screen_perm {
             "提示：尚未授予「录屏与系统录音」权限，无法抓取菜单栏图标预览".to_string()
+        } else if hidden_missing_imgs > 0 && cgs::is_active_space_fullscreen() {
+            "当前为全屏空间（系统已收起菜单栏）：切回普通桌面点一次「刷新图标列表」即可永久缓存图标".to_string()
         } else if !snapshot.ax_perm {
             "提示：拖动排布需要开启「辅助功能」权限（可在下方或「外观与行为」标签页一键跳转）".to_string()
         } else {

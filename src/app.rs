@@ -954,6 +954,26 @@ define_class!(
         fn on_active_space_changed(&self, _note: &NSNotification) {
             if let Some(ctrl) = self.ivars().controller.borrow().clone() {
                 ctrl.close_ice_bar();
+                // If we cold-started inside a fullscreen Space with no cached icons yet,
+                // warm up the lightweight disk snapshot once as soon as the user enters a desktop Space.
+                if !cgs::is_active_space_fullscreen()
+                    && !capture::has_cached_icons()
+                    && cgs::has_screen_capture_permission()
+                {
+                    let ctrl_warm = ctrl.clone();
+                    let blk = RcBlock::new(move |_t: std::ptr::NonNull<NSTimer>| {
+                        if !cgs::is_active_space_fullscreen() {
+                            let _ = ctrl_warm.fetch_layout_snapshot();
+                            let win_ctrl = ctrl_warm.settings_window.borrow().clone();
+                            if let Some(wc) = win_ctrl {
+                                wc.refresh_layout(None);
+                            }
+                        }
+                    });
+                    let _t = unsafe {
+                        NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.45, false, &blk)
+                    };
+                }
             }
         }
 
