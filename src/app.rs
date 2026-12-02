@@ -1,0 +1,769 @@
+use std::cell::{Cell, RefCell};
+use std::process::Command;
+use std::rc::Rc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use block2::RcBlock;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, Bool};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSEventModifierFlags,
+    NSEventType, NSImage, NSMenu, NSMenuItem, NSRunningApplication, NSScreen, NSStatusBar,
+    NSStatusItem, NSVariableStatusItemLength, NSWorkspace,
+};
+use objc2_foundation::{
+    NSBundle, NSNotification, NSObject, NSObjectProtocol, NSString, NSTimer, NSUserDefaults,
+};
+
+use crate::capture;
+use crate::cgs;
+use crate::click::{self, ClickButton};
+use crate::config::{ClickStrategy, Config};
+use crate::ice_bar::IceBarPanel;
+use crate::menu_bar::{self, HorizontalSpan, MenuBarItem};
+
+const MAIN_AUTOSAVE: &str = "IceRustMain";
+const HIDDEN_AUTOSAVE: &str = "IceRustHidden";
+
+/// Returns a minimal divider length wide enough to push all left items offscreen on every display
+/// without allocating a giant 10,000pt Retina backing texture (~100 MB peak on macOS 26).
+fn adaptive_hidden_length(mtm: MainThreadMarker) -> f64 {
+    let screens = NSScreen::screens(mtm);
+    let mut max_w = 1470.0_f64;
+    for screen in screens {
+        max_w = max_w.max(screen.frame().size.width);
+    }
+    (max_w + 320.0).clamp(1600.0, 4200.0)
+}
+
+pub struct AppController {
+    mtm: MainThreadMarker,
+    config: RefCell<Config>,
+    main_item: Retained<NSStatusItem>,
+    hidden_item: Retained<NSStatusItem>,
+    ice_bar: RefCell<IceBarPanel>,
+    /// True when `hidden_item` is expanded to 10_000pt (hiding items to its left).
+    hiding_active: Cell<bool>,
+    /// True while user manually expanded the menu bar to Cmd-drag icons.
+    layout_edit_mode: Cell<bool>,
+    /// Temporary timer waiting for a clicked hidden item's popup menu to dismiss before rehiding.
+    rehide_timer: RefCell<Option<Retained<NSTimer>>>,
+}
+
+impl AppController {
+    pub fn new(mtm: MainThreadMarker, config: Config) -> Rc<Self> {
+        // Seed preferred positions on first launch so IceRustHidden starts directly left of IceRustMain.
+        let defaults = NSUserDefaults::standardUserDefaults();
+        let main_pos_key = NSString::from_str(&format!("NSStatusItem Preferred Position {MAIN_AUTOSAVE}"));
+        let hidden_pos_key = NSString::from_str(&format!("NSStatusItem Preferred Position {HIDDEN_AUTOSAVE}"));
+        if defaults.objectForKey(&main_pos_key).is_none() {
+            defaults.setDouble_forKey(0.0, &main_pos_key);
+        }
+        if defaults.objectForKey(&hidden_pos_key).is_none() {
+            defaults.setDouble_forKey(1.0, &hidden_pos_key);
+        }
+
+        let bar = NSStatusBar::systemStatusBar();
+        let main_item = bar.statusItemWithLength(NSVariableStatusItemLength);
+        main_item.setAutosaveName(Some(&NSString::from_str(MAIN_AUTOSAVE)));
+
+        let hidden_item = bar.statusItemWithLength(NSVariableStatusItemLength);
+        hidden_item.setAutosaveName(Some(&NSString::from_str(HIDDEN_AUTOSAVE)));
+
+        let start_hidden = config.start_hidden;
+        let controller = Rc::new(Self {
+            mtm,
+            config: RefCell::new(config),
+            main_item,
+            hidden_item,
+            ice_bar: RefCell::new(IceBarPanel::new(mtm)),
+            hiding_active: Cell::new(start_hidden),
+            layout_edit_mode: Cell::new(false),
+            rehide_timer: RefCell::new(None),
+        });
+
+        controller.configure_main_button();
+        controller.apply_hidden_divider_state();
+        controller
+    }
+
+    fn configure_main_button(&self) {
+        if let Some(btn) = self.main_item.button(self.mtm) {
+            let sym_name = NSString::from_str("line.3.horizontal.decrease");
+            if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(&sym_name, None) {
+                img.setTemplate(true);
+                btn.setImage(Some(&img));
+            } else {
+                btn.setTitle(&NSString::from_str("◈"));
+            }
+            btn.setToolTip(Some(&NSString::from_str(
+                "IceRust — Left click: Ice Bar · Right click: Menu",
+            )));
+            let mask = objc2_app_kit::NSEventMask::LeftMouseDown
+                | objc2_app_kit::NSEventMask::RightMouseUp;
+            let _ = btn.sendActionOn(mask);
+        }
+    }
+
+    pub fn bind_actions(&self, target: &AppDelegate) {
+        if let Some(btn) = self.main_item.button(self.mtm) {
+            unsafe {
+                btn.setTarget(Some(target));
+                btn.setAction(Some(sel!(onMainItemClicked:)));
+            }
+        }
+        if let Some(btn) = self.hidden_item.button(self.mtm) {
+            unsafe {
+                btn.setTarget(Some(target));
+                btn.setAction(Some(sel!(onHiddenItemClicked:)));
+            }
+        }
+    }
+
+    fn main_window_id(&self) -> Option<u32> {
+        let btn = self.main_item.button(self.mtm)?;
+        let win = btn.window()?;
+        let num = win.windowNumber();
+        // On macOS 26+, remote status bar windows return a 64-bit proxy ID (e.g. 0x1_0000_0000).
+        (num > 0 && num <= u32::MAX as isize).then_some(num as u32)
+    }
+
+    fn hidden_window_id(&self) -> Option<u32> {
+        let btn = self.hidden_item.button(self.mtm)?;
+        let win = btn.window()?;
+        let num = win.windowNumber();
+        (num > 0 && num <= u32::MAX as isize).then_some(num as u32)
+    }
+
+    fn main_span(&self) -> Option<HorizontalSpan> {
+        let btn = self.main_item.button(self.mtm)?;
+        let frame = btn.window()?.frame();
+        (frame.size.width > 0.0).then_some(HorizontalSpan {
+            min_x: frame.origin.x,
+            width: frame.size.width,
+        })
+    }
+
+    fn hidden_span(&self) -> Option<HorizontalSpan> {
+        let btn = self.hidden_item.button(self.mtm)?;
+        let frame = btn.window()?.frame();
+        (frame.size.width > 0.0).then_some(HorizontalSpan {
+            min_x: frame.origin.x,
+            width: frame.size.width,
+        })
+    }
+
+    fn apply_hidden_divider_state(&self) {
+        let hiding = self.hiding_active.get() && !self.layout_edit_mode.get();
+        if hiding {
+            self.hidden_item.setLength(adaptive_hidden_length(self.mtm));
+            if let Some(btn) = self.hidden_item.button(self.mtm) {
+                if let Some(cell) = btn.cell() {
+                    cell.setEnabled(false);
+                }
+                btn.highlight(false);
+                btn.setImage(None);
+                btn.setTitle(&NSString::from_str(""));
+            }
+        } else {
+            self.hidden_item.setLength(NSVariableStatusItemLength);
+            if let Some(btn) = self.hidden_item.button(self.mtm) {
+                if let Some(cell) = btn.cell() {
+                    cell.setEnabled(true);
+                }
+                let show_div = self.config.borrow().show_divider_when_expanded
+                    || self.layout_edit_mode.get();
+                if show_div {
+                    let sym = NSString::from_str("chevron.left");
+                    if let Some(img) =
+                        NSImage::imageWithSystemSymbolName_accessibilityDescription(&sym, None)
+                    {
+                        img.setTemplate(true);
+                        btn.setImage(Some(&img));
+                    } else {
+                        btn.setTitle(&NSString::from_str("‹"));
+                    }
+                } else {
+                    btn.setImage(None);
+                    btn.setTitle(&NSString::from_str(""));
+                }
+            }
+        }
+    }
+
+    pub fn close_ice_bar(&self) {
+        self.ice_bar.borrow_mut().close();
+    }
+
+    pub fn toggle_ice_bar(self: &Rc<Self>) {
+        if self.ice_bar.borrow().is_open() {
+            self.close_ice_bar();
+            return;
+        }
+        self.show_ice_bar(false);
+    }
+
+    pub fn show_ice_bar(self: &Rc<Self>, preview_all_if_empty: bool) {
+        let cfg = self.config.borrow().clone();
+        if !cfg.use_ice_bar {
+            let next = !self.hiding_active.get();
+            self.hiding_active.set(next);
+            self.apply_hidden_divider_state();
+            return;
+        }
+
+        let own_pid = std::process::id() as i32;
+        let all_items = menu_bar::list_menu_bar_items(false, true);
+        let main_span = self.main_span();
+        let hidden_span = self.hidden_span();
+        let partitioned = menu_bar::partition_items(
+            &all_items,
+            own_pid,
+            self.main_window_id(),
+            self.hidden_window_id(),
+            main_span,
+            hidden_span,
+        );
+        let screen_perm = cgs::has_screen_capture_permission();
+        cgs::log_line(&format!(
+            "bar open: main_span={:?} hidden_span={:?} hidden={} visible={} screen_perm={} ax_perm={}",
+            main_span,
+            hidden_span,
+            partitioned.hidden.len(),
+            partitioned.visible.len(),
+            screen_perm,
+            cgs::is_accessibility_trusted()
+        ));
+
+        let mut target_items = partitioned.hidden;
+        let mut status_msg: Option<&str> = None;
+        let mut on_message_click: Option<crate::ice_bar::ActionCallback> = None;
+
+        if !screen_perm {
+            target_items.clear();
+            status_msg = Some("需要录屏权限才能显示图标 · 点击此处打开系统设置（勾选后请重启）");
+            let weak_for_perm = Rc::downgrade(self);
+            on_message_click = Some(Rc::new(move || {
+                if let Some(ctrl) = weak_for_perm.upgrade() {
+                    ctrl.close_ice_bar();
+                }
+                cgs::request_screen_capture_permission();
+            }));
+        } else if target_items.is_empty() && preview_all_if_empty {
+            // Demo/preview mode: show up to 8 non-self items so user can inspect pill visuals immediately.
+            let main_wid = self.main_window_id();
+            let hidden_wid = self.hidden_window_id();
+            target_items = all_items
+                .into_iter()
+                .filter(|i| {
+                    i.owner_pid != own_pid
+                        && main_wid != Some(i.window_id)
+                        && hidden_wid != Some(i.window_id)
+                        && !main_span.is_some_and(|s| s.matches_rect(i.frame))
+                        && !hidden_span.is_some_and(|s| s.matches_rect(i.frame))
+                        && i.frame.size.width < 1000.0
+                        && i.can_be_hidden()
+                })
+                .take(8)
+                .collect();
+        } else if target_items.is_empty() {
+            status_msg = Some("No hidden items · Right-click → Expand Menu Bar");
+        }
+
+        let scale = NSScreen::mainScreen(self.mtm)
+            .map(|s| s.backingScaleFactor())
+            .unwrap_or(2.0);
+        let thickness = NSStatusBar::systemStatusBar().thickness();
+
+        let captured = if target_items.is_empty() {
+            Vec::new()
+        } else {
+            let mut items_cap = capture::capture_items_once(&target_items, scale, thickness);
+            let ok_cnt = items_cap.iter().filter(|c| c.image.is_some()).count();
+            if ok_cnt == 0 {
+                status_msg = Some("抓图返回为空 · 请在「录屏与系统录音」重新勾选 IceRust 后重启");
+                let weak_for_perm = Rc::downgrade(self);
+                on_message_click = Some(Rc::new(move || {
+                    if let Some(ctrl) = weak_for_perm.upgrade() {
+                        ctrl.close_ice_bar();
+                    }
+                    cgs::request_screen_capture_permission();
+                }));
+                Vec::new()
+            } else {
+                if cfg.appearance.auto_invert_dark_icons {
+                    capture::adapt_dark_icons_for_dark_pill(&mut items_cap);
+                }
+                items_cap
+            }
+        };
+
+        let weak_self = Rc::downgrade(self);
+        let on_item_click: crate::ice_bar::ItemClickCallback = Rc::new(move |item, button| {
+            if let Some(ctrl) = weak_self.upgrade() {
+                ctrl.handle_ice_bar_item_click(item, button);
+            }
+        });
+
+        let weak_dismiss = Rc::downgrade(self);
+        let on_dismiss: crate::ice_bar::DismissCallback = Rc::new(move || {
+            if let Some(ctrl) = weak_dismiss.upgrade() {
+                ctrl.close_ice_bar();
+            }
+        });
+
+        let anchor_mid_x = main_span.map(HorizontalSpan::mid_x).or_else(|| {
+            self.main_window_id()
+                .and_then(cgs::window_frame)
+                .map(|r| r.origin.x + r.size.width / 2.0)
+        });
+
+        self.ice_bar.borrow_mut().show(
+            self.mtm,
+            captured,
+            &cfg,
+            anchor_mid_x,
+            status_msg,
+            on_message_click,
+            on_item_click,
+            on_dismiss,
+        );
+    }
+
+    fn handle_ice_bar_item_click(self: &Rc<Self>, item: MenuBarItem, button: ClickButton) {
+        // Always release Ice Bar image buffers immediately before clicking through.
+        self.close_ice_bar();
+
+        if !cgs::is_accessibility_trusted() {
+            eprintln!(
+                "[ice-rust] Accessibility permission required to forward clicks to '{}'",
+                item.display_name
+            );
+        }
+
+        let strategy = self.config.borrow().click_strategy;
+        let max_wait_secs = self.config.borrow().temp_show_rehide_secs.clamp(2.0, 30.0);
+
+        // If item is already visibly positioned on the main display, click it directly.
+        let display = cgs::main_display_bounds();
+        if let Some(live_frame) = cgs::window_frame(item.window_id) {
+            if live_frame.origin.x >= display.origin.x
+                && live_frame.origin.x + live_frame.size.width
+                    <= display.origin.x + display.size.width + 2.0
+            {
+                let _ = click::click_item_at_current_frame(&item, button);
+                return;
+            }
+        }
+
+        match strategy {
+            ClickStrategy::ExpandClick => {
+                self.expand_and_click_item(item, button, max_wait_secs);
+            }
+            ClickStrategy::TempMove => {
+                // Find leftmost on-screen visible item as temporary anchor; fallback to ExpandClick if unavailable.
+                let own_pid = std::process::id() as i32;
+                let all = menu_bar::list_menu_bar_items(false, true);
+                let part = menu_bar::partition_items(
+                    &all,
+                    own_pid,
+                    self.main_window_id(),
+                    self.hidden_window_id(),
+                    self.main_span(),
+                    self.hidden_span(),
+                );
+                let anchor = part
+                    .visible
+                    .into_iter()
+                    .find(|i| i.frame.origin.x >= display.origin.x);
+                if let Some(anchor_item) = anchor {
+                    let baseline_wids: Vec<u32> = cgs::on_screen_windows_for_pid(item.owner_pid)
+                        .into_iter()
+                        .map(|w| w.window_id)
+                        .collect();
+                    let hidden_wid = self.hidden_window_id();
+                    if click::move_item_relative(&item, anchor_item.window_id, false).is_ok() {
+                        let _ = click::click_item_at_current_frame(&item, button);
+                        self.schedule_rehide_after_popup(
+                            item.owner_pid,
+                            baseline_wids,
+                            max_wait_secs,
+                            Some((item, hidden_wid)),
+                        );
+                        return;
+                    }
+                }
+                self.expand_and_click_item(item, button, max_wait_secs);
+            }
+        }
+    }
+
+    fn expand_and_click_item(self: &Rc<Self>, item: MenuBarItem, button: ClickButton, max_wait_secs: f64) {
+        let was_hiding = self.hiding_active.get();
+        let baseline_wids: Vec<u32> = cgs::on_screen_windows_for_pid(item.owner_pid)
+            .into_iter()
+            .map(|w| w.window_id)
+            .collect();
+
+        if was_hiding {
+            self.hiding_active.set(false);
+            self.apply_hidden_divider_state();
+            thread::sleep(Duration::from_millis(45));
+        }
+
+        if let Err(err) = click::click_item_at_current_frame(&item, button) {
+            eprintln!("[ice-rust] click forwarding failed: {err}");
+        }
+
+        if was_hiding && !self.layout_edit_mode.get() {
+            self.schedule_rehide_after_popup(item.owner_pid, baseline_wids, max_wait_secs, None);
+        }
+    }
+
+    fn schedule_rehide_after_popup(
+        self: &Rc<Self>,
+        target_pid: i32,
+        baseline_wids: Vec<u32>,
+        max_wait_secs: f64,
+        return_move: Option<(MenuBarItem, Option<u32>)>,
+    ) {
+        if let Some(old) = self.rehide_timer.borrow_mut().take() {
+            old.invalidate();
+        }
+        let start = Instant::now();
+        let saw_popup = Cell::new(false);
+        let weak_self = Rc::downgrade(self);
+
+        let block = RcBlock::new(move |timer_ptr: std::ptr::NonNull<NSTimer>| {
+            let timer = unsafe { timer_ptr.as_ref() };
+            let Some(ctrl) = weak_self.upgrade() else {
+                timer.invalidate();
+                return;
+            };
+            let elapsed = start.elapsed().as_secs_f64();
+            let popup_open = click::has_new_popup_window(target_pid, &baseline_wids);
+            if popup_open {
+                saw_popup.set(true);
+            }
+            let should_finish = (saw_popup.get() && !popup_open)
+                || (!saw_popup.get() && elapsed >= 1.2)
+                || elapsed >= max_wait_secs;
+            if should_finish {
+                timer.invalidate();
+                ctrl.rehide_timer.borrow_mut().take();
+                if let Some((ref moved_item, Some(hwid))) = return_move {
+                    let _ = click::move_item_relative(moved_item, hwid, false);
+                } else if !ctrl.layout_edit_mode.get() {
+                    ctrl.hiding_active.set(true);
+                    ctrl.apply_hidden_divider_state();
+                }
+            }
+        });
+
+        let timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.25, true, &block) };
+        *self.rehide_timer.borrow_mut() = Some(timer);
+    }
+
+    pub fn toggle_layout_edit_mode(&self) {
+        self.close_ice_bar();
+        let next = !self.layout_edit_mode.get();
+        self.layout_edit_mode.set(next);
+        if !next {
+            self.hiding_active.set(true);
+        }
+        self.apply_hidden_divider_state();
+    }
+
+    pub fn reload_config(&self) {
+        let cfg = Config::load_or_default();
+        *self.config.borrow_mut() = cfg;
+        self.apply_hidden_divider_state();
+    }
+
+    pub fn build_context_menu(&self, target: &AppDelegate) -> Retained<NSMenu> {
+        let menu = NSMenu::initWithTitle(NSMenu::alloc(self.mtm), &NSString::from_str("IceRust"));
+
+        let add_item = |title: &str, action: objc2::runtime::Sel, key: &str, checked: bool| {
+            let item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(self.mtm),
+                    &NSString::from_str(title),
+                    Some(action),
+                    &NSString::from_str(key),
+                )
+            };
+            unsafe { item.setTarget(Some(target)) };
+            if checked {
+                item.setState(1);
+            }
+            menu.addItem(&item);
+        };
+
+        let bar_title = if self.ice_bar.borrow().is_open() {
+            "Hide Ice Bar"
+        } else {
+            "Show Ice Bar"
+        };
+        add_item(bar_title, sel!(onMenuToggleBar:), "", false);
+        add_item(
+            "Expand Menu Bar (⌘-Drag Layout)",
+            sel!(onMenuToggleLayout:),
+            "",
+            self.layout_edit_mode.get(),
+        );
+        add_item("Preview Pill (Sample Icons)", sel!(onMenuPreviewBar:), "", false);
+
+        menu.addItem(&NSMenuItem::separatorItem(self.mtm));
+
+        add_item("Open Config File…", sel!(onMenuOpenConfig:), ",", false);
+        add_item("Reload Config", sel!(onMenuReloadConfig:), "r", false);
+
+        if !cgs::has_screen_capture_permission() {
+            add_item(
+                "Request Screen Recording Permission…",
+                sel!(onMenuRequestScreenPerm:),
+                "",
+                false,
+            );
+        }
+
+        menu.addItem(&NSMenuItem::separatorItem(self.mtm));
+
+        let quit = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(self.mtm),
+                &NSString::from_str("Quit IceRust"),
+                Some(sel!(onMenuQuit:)),
+                &NSString::from_str("q"),
+            )
+        };
+        unsafe { quit.setTarget(Some(target)) };
+        menu.addItem(&quit);
+
+        menu
+    }
+
+    pub fn show_context_menu(&self, target: &AppDelegate) {
+        self.close_ice_bar();
+        let menu = self.build_context_menu(target);
+        self.main_item.setMenu(Some(&menu));
+        if let Some(btn) = self.main_item.button(self.mtm) {
+            unsafe { btn.performClick(None) };
+        }
+        self.main_item.setMenu(None);
+    }
+}
+
+pub struct RunOptions {
+    pub demo_mode: bool,
+    pub no_hide: bool,
+    pub bench_cycle: bool,
+}
+
+pub struct AppDelegateIvars {
+    controller: RefCell<Option<Rc<AppController>>>,
+    options: Cell<(bool, bool, bool)>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "IceRustAppDelegate"]
+    #[ivars = AppDelegateIvars]
+    pub struct AppDelegate;
+
+    unsafe impl NSObjectProtocol for AppDelegate {}
+
+    unsafe impl NSApplicationDelegate for AppDelegate {
+        #[unsafe(method(applicationDidFinishLaunching:))]
+        fn application_did_finish_launching(&self, _notification: &NSNotification) {
+            let mtm = MainThreadMarker::from(self);
+            let (demo_mode, no_hide, bench_cycle) = self.ivars().options.get();
+            let mut cfg = Config::load_or_default();
+            if no_hide {
+                cfg.start_hidden = false;
+            }
+            let ctrl = AppController::new(mtm, cfg);
+            ctrl.bind_actions(self);
+
+            // Close Ice Bar automatically when active space changes.
+            let ws_nc = NSWorkspace::sharedWorkspace().notificationCenter();
+            unsafe {
+                ws_nc.addObserver_selector_name_object(
+                    self,
+                    sel!(onActiveSpaceChanged:),
+                    Some(objc2_app_kit::NSWorkspaceActiveSpaceDidChangeNotification),
+                    None,
+                );
+            }
+
+            if bench_cycle {
+                eprintln!("[bench] phase=idle pid={}", std::process::id());
+                let ctrl_open = ctrl.clone();
+                let open_blk = RcBlock::new(move |_t: std::ptr::NonNull<NSTimer>| {
+                    ctrl_open.show_ice_bar(true);
+                    eprintln!("[bench] phase=open pid={}", std::process::id());
+                });
+                let _t1 = unsafe {
+                    NSTimer::scheduledTimerWithTimeInterval_repeats_block(2.0, false, &open_blk)
+                };
+
+                let ctrl_close = ctrl.clone();
+                let close_blk = RcBlock::new(move |_t: std::ptr::NonNull<NSTimer>| {
+                    ctrl_close.close_ice_bar();
+                    eprintln!("[bench] phase=closed pid={}", std::process::id());
+                });
+                let _t2 = unsafe {
+                    NSTimer::scheduledTimerWithTimeInterval_repeats_block(5.0, false, &close_blk)
+                };
+
+                let quit_blk = RcBlock::new(move |_t: std::ptr::NonNull<NSTimer>| {
+                    eprintln!("[bench] phase=done pid={}", std::process::id());
+                    if let Some(m) = MainThreadMarker::new() {
+                        NSApplication::sharedApplication(m).terminate(None);
+                    }
+                });
+                let _t3 = unsafe {
+                    NSTimer::scheduledTimerWithTimeInterval_repeats_block(11.0, false, &quit_blk)
+                };
+            } else if demo_mode {
+                ctrl.show_ice_bar(true);
+            }
+            *self.ivars().controller.borrow_mut() = Some(ctrl);
+        }
+    }
+
+    impl AppDelegate {
+        #[unsafe(method(onMainItemClicked:))]
+        fn on_main_item_clicked(&self, _sender: Option<&AnyObject>) {
+            let mtm = MainThreadMarker::from(self);
+            let Some(ctrl) = self.ivars().controller.borrow().clone() else {
+                return;
+            };
+            let app = NSApplication::sharedApplication(mtm);
+            let Some(event) = app.currentEvent() else {
+                ctrl.toggle_ice_bar();
+                return;
+            };
+            let etype = event.r#type();
+            let mods = event.modifierFlags();
+            if etype == NSEventType::RightMouseUp
+                || etype == NSEventType::RightMouseDown
+                || mods.contains(NSEventModifierFlags::Control)
+            {
+                ctrl.show_context_menu(self);
+            } else {
+                ctrl.toggle_ice_bar();
+            }
+        }
+
+        #[unsafe(method(onHiddenItemClicked:))]
+        fn on_hidden_item_clicked(&self, _sender: Option<&AnyObject>) {
+            if let Some(ctrl) = self.ivars().controller.borrow().clone() {
+                ctrl.toggle_layout_edit_mode();
+            }
+        }
+
+        #[unsafe(method(onActiveSpaceChanged:))]
+        fn on_active_space_changed(&self, _note: &NSNotification) {
+            if let Some(ctrl) = self.ivars().controller.borrow().clone() {
+                ctrl.close_ice_bar();
+            }
+        }
+
+        #[unsafe(method(onMenuToggleBar:))]
+        fn on_menu_toggle_bar(&self, _sender: Option<&AnyObject>) {
+            if let Some(ctrl) = self.ivars().controller.borrow().clone() {
+                ctrl.toggle_ice_bar();
+            }
+        }
+
+        #[unsafe(method(onMenuToggleLayout:))]
+        fn on_menu_toggle_layout(&self, _sender: Option<&AnyObject>) {
+            if let Some(ctrl) = self.ivars().controller.borrow().clone() {
+                ctrl.toggle_layout_edit_mode();
+            }
+        }
+
+        #[unsafe(method(onMenuPreviewBar:))]
+        fn on_menu_preview_bar(&self, _sender: Option<&AnyObject>) {
+            if let Some(ctrl) = self.ivars().controller.borrow().clone() {
+                ctrl.show_ice_bar(true);
+            }
+        }
+
+        #[unsafe(method(onMenuOpenConfig:))]
+        fn on_menu_open_config(&self, _sender: Option<&AnyObject>) {
+            if let Some(path) = Config::ensure_default_file() {
+                let _ = Command::new("open").arg(path).spawn();
+            }
+        }
+
+        #[unsafe(method(onMenuReloadConfig:))]
+        fn on_menu_reload_config(&self, _sender: Option<&AnyObject>) {
+            if let Some(ctrl) = self.ivars().controller.borrow().clone() {
+                ctrl.reload_config();
+            }
+        }
+
+        #[unsafe(method(onMenuRequestScreenPerm:))]
+        fn on_menu_request_screen_perm(&self, _sender: Option<&AnyObject>) {
+            cgs::request_screen_capture_permission();
+        }
+
+        #[unsafe(method(onMenuQuit:))]
+        fn on_menu_quit(&self, _sender: Option<&AnyObject>) {
+            let mtm = MainThreadMarker::from(self);
+            if let Some(ctrl) = self.ivars().controller.borrow().clone() {
+                ctrl.close_ice_bar();
+            }
+            NSApplication::sharedApplication(mtm).terminate(None);
+        }
+    }
+);
+
+impl AppDelegate {
+    pub fn new(mtm: MainThreadMarker, opts: RunOptions) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(AppDelegateIvars {
+            controller: RefCell::new(None),
+            options: Cell::new((opts.demo_mode, opts.no_hide, opts.bench_cycle)),
+        });
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+fn ensure_single_instance() -> bool {
+    let my_pid = std::process::id() as i32;
+    let bundle_id = NSBundle::mainBundle()
+        .bundleIdentifier()
+        .unwrap_or_else(|| NSString::from_str("dev.wstki.IceRust"));
+    let running = NSRunningApplication::runningApplicationsWithBundleIdentifier(&bundle_id);
+    for app in running {
+        if app.processIdentifier() != my_pid {
+            eprintln!(
+                "[ice-rust] another instance (pid={}) is already running; exiting.",
+                app.processIdentifier()
+            );
+            return false;
+        }
+    }
+    true
+}
+
+pub fn run_app(opts: RunOptions) {
+    if !opts.bench_cycle && !ensure_single_instance() {
+        return;
+    }
+    let mtm = MainThreadMarker::new().expect("must run on main thread");
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+
+    let delegate = AppDelegate::new(mtm, opts);
+    app.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(&*delegate)));
+    app.run();
+    // Keep delegate alive for the entire run loop.
+    let _ = Bool::YES;
+    drop(delegate);
+}
