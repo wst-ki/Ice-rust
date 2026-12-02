@@ -402,58 +402,61 @@ fn image_from_rgba8(buf: &RgbaBuffer) -> Option<CFRetained<CGImage>> {
     CGBitmapContextCreateImage(Some(&ctx))
 }
 
-/// Detects whether captured menu bar icons were rendered for a light menu bar (dark monochrome
-/// symbols) and selectively inverts dark neutral pixels to crisp white for a dark floating pill,
-/// leaving colored icons, colored rings/arcs, and white badges intact.
+/// Per-icon dark-pill contrast adaptation: on macOS 26, onscreen system icons (e.g. Control
+/// Center / Clock) and offscreen hidden items can simultaneously have opposite polarities
+/// (light-bar black vs dark-bar white). Evaluate each icon's neutral pixels independently so
+/// dark monochrome icons and dark numerals inside colored rings invert cleanly to white, while
+/// white icons, colored app icons, and light-card badges stay untouched.
 pub fn adapt_dark_icons_for_dark_pill(captured: &mut [CapturedItem]) {
-    let mut buffers: Vec<Option<RgbaBuffer>> = Vec::with_capacity(captured.len());
-    let mut neutral_luma_sum = 0.0_f64;
-    let mut neutral_weight_sum = 0.0_f64;
+    let mut inverted_cnt = 0usize;
+    let mut evaluated_cnt = 0usize;
 
-    for cap in captured.iter() {
-        let buf = cap.image.as_deref().and_then(rasterize_rgba8);
-        if let Some(ref b) = buf {
-            for px in b.pixels.chunks_exact(4) {
-                let a = px[3];
-                if a < 40 {
-                    continue;
-                }
-                let af = a as f64;
-                let r = ((px[0] as f64) * 255.0 / af).min(255.0);
-                let g = ((px[1] as f64) * 255.0 / af).min(255.0);
-                let bl = ((px[2] as f64) * 255.0 / af).min(255.0);
-                let chroma = r.max(g).max(bl) - r.min(g).min(bl);
-                if chroma <= 38.0 {
-                    let luma = (0.299 * r + 0.587 * g + 0.114 * bl) / 255.0;
-                    let w = af / 255.0;
-                    neutral_luma_sum += luma * w;
-                    neutral_weight_sum += w;
+    for cap in captured.iter_mut() {
+        let Some(mut buf) = cap.image.as_deref().and_then(rasterize_rgba8) else {
+            continue;
+        };
+
+        let mut neutral_luma_sum = 0.0_f64;
+        let mut neutral_weight_sum = 0.0_f64;
+        let mut bright_neutral_weight = 0.0_f64;
+        let mut dark_neutral_weight = 0.0_f64;
+
+        for px in buf.pixels.chunks_exact(4) {
+            let a = px[3];
+            if a < 36 {
+                continue;
+            }
+            let af = a as f64;
+            let r = ((px[0] as f64) * 255.0 / af).min(255.0);
+            let g = ((px[1] as f64) * 255.0 / af).min(255.0);
+            let bl = ((px[2] as f64) * 255.0 / af).min(255.0);
+            let chroma = r.max(g).max(bl) - r.min(g).min(bl);
+            if chroma <= 42.0 {
+                let luma = (0.299 * r + 0.587 * g + 0.114 * bl) / 255.0;
+                let w = af / 255.0;
+                neutral_luma_sum += luma * w;
+                neutral_weight_sum += w;
+                if luma >= 0.72 {
+                    bright_neutral_weight += w;
+                } else if luma <= 0.45 {
+                    dark_neutral_weight += w;
                 }
             }
         }
-        buffers.push(buf);
-    }
 
-    if neutral_weight_sum < 1.0 {
-        cgs::log_line(&format!(
-            "dark-pill adapt: skipped (neutral_weight={neutral_weight_sum:.2}, items={})",
-            captured.len()
-        ));
-        return;
-    }
-    let avg_luma = neutral_luma_sum / neutral_weight_sum;
-    let should_invert = avg_luma < 0.45;
-    cgs::log_line(&format!(
-        "dark-pill adapt: neutral_avg_luma={avg_luma:.3} invert={should_invert}"
-    ));
-    if !should_invert {
-        return;
-    }
-
-    for (cap, maybe_buf) in captured.iter_mut().zip(buffers.into_iter()) {
-        let Some(mut buf) = maybe_buf else {
+        if neutral_weight_sum < 1.0 {
             continue;
-        };
+        }
+        evaluated_cnt += 1;
+        let icon_avg_luma = neutral_luma_sum / neutral_weight_sum;
+        // Skip white-card icons (large bright neutral background) and already-white template icons.
+        let is_white_card = bright_neutral_weight > dark_neutral_weight * 1.4 && icon_avg_luma >= 0.50;
+        let should_invert = !is_white_card && (icon_avg_luma < 0.48 || dark_neutral_weight > bright_neutral_weight * 2.0);
+        if !should_invert {
+            continue;
+        }
+
+        inverted_cnt += 1;
         for px in buf.pixels.chunks_exact_mut(4) {
             let a = px[3];
             if a == 0 {
@@ -474,7 +477,6 @@ pub fn adapt_dark_icons_for_dark_pill(captured: &mut [CapturedItem]) {
                 let nr = r + (inv - r) * w;
                 let ng = g + (inv - g) * w;
                 let nb = bl + (inv - bl) * w;
-                // Mild alpha lift for thin dark monochrome strokes so subtle outline icons remain crisp.
                 let new_a = if luma < 95.0 && a >= 24 && a <= 220 && w > 0.6 {
                     (((af / 255.0).powf(0.78) * 255.0).round() as u32).min(255) as u8
                 } else {
@@ -491,4 +493,9 @@ pub fn adapt_dark_icons_for_dark_pill(captured: &mut [CapturedItem]) {
             cap.image = Some(new_img);
         }
     }
+
+    cgs::log_line(&format!(
+        "dark-pill adapt (per-icon): inverted={inverted_cnt}/{evaluated_cnt} (total={})",
+        captured.len()
+    ));
 }
