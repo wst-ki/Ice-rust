@@ -131,10 +131,11 @@ if [[ "$DO_INSTALL" == "true" ]]; then
   rm -rf "$DEST_APP"
   ditto "$APP_DIR" "$DEST_APP"
   touch "$DEST_APP"
-  # If user enabled LaunchAgent earlier, repoint it to /Applications/IceRust.app.
+  # If user enabled LaunchAgent earlier, repoint it cleanly to /Applications/IceRust.app.
   AGENT_PLIST="$HOME/Library/LaunchAgents/${BUNDLE_ID}.plist"
   if [[ -f "$AGENT_PLIST" ]]; then
-    sed -i '' "s|<string>.*${APP_NAME}</string>|<string>${DEST_APP}/Contents/MacOS/${APP_NAME}</string>|g" "$AGENT_PLIST"
+    /usr/libexec/PlistBuddy -c "Set :Label ${BUNDLE_ID}" "$AGENT_PLIST" >/dev/null 2>&1 || true
+    /usr/libexec/PlistBuddy -c "Set :ProgramArguments:0 ${DEST_APP}/Contents/MacOS/${APP_NAME}" "$AGENT_PLIST" >/dev/null 2>&1 || true
   fi
   echo "Installed to $DEST_APP"
 fi
