@@ -549,7 +549,7 @@ impl LayoutBoardView {
         let mut layout_coords: Vec<(f64, f64, f64, CapturedItem)> = Vec::with_capacity(items.len());
 
         for cap in items {
-            let tile_w = (cap.point_size.width + 10.0).clamp(30.0, 88.0);
+            let tile_w = (cap.point_size.width + 12.0).clamp(32.0, 180.0);
             if cursor_x > 0.0 && cursor_x + tile_w > usable_w {
                 cursor_x = 0.0;
                 cursor_y += row_h + row_gap;

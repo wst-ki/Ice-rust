@@ -92,6 +92,7 @@ fn resolve_display_name(
             return match t {
                 "AccessibilityShortcuts" => "Accessibility Shortcuts".to_string(),
                 "BentoBox" => best.to_string(),
+                "Clock" => "时钟".to_string(),
                 "FocusModes" => "Focus".to_string(),
                 "KeyboardBrightness" => "Keyboard Brightness".to_string(),
                 "MusicRecognition" => "Music Recognition".to_string(),
@@ -100,6 +101,7 @@ fn resolve_display_name(
                 "StageManager" => "Stage Manager".to_string(),
                 "UserSwitcher" => "Fast User Switching".to_string(),
                 "WiFi" => "Wi-Fi".to_string(),
+                other if other.starts_with("Item-") => "菜单栏应用".to_string(),
                 _ => t.to_string(),
             };
         }
