@@ -167,6 +167,30 @@ impl HorizontalSpan {
     }
 }
 
+/// Finds the real WindowServer CGWindowID matching a control item's AppKit HorizontalSpan
+/// or title (essential on macOS 26 where NSStatusItem's local windowNumber is a 64-bit proxy).
+pub fn find_control_window_id(
+    all_items: &[MenuBarItem],
+    explicit_wid: Option<CGWindowID>,
+    span: Option<HorizontalSpan>,
+    autosave_title: &str,
+) -> Option<CGWindowID> {
+    if let Some(wid) = explicit_wid {
+        if cgs::window_frame(wid).is_some() {
+            return Some(wid);
+        }
+    }
+    if let Some(s) = span {
+        if let Some(found) = all_items.iter().find(|i| s.matches_rect(i.frame)) {
+            return Some(found.window_id);
+        }
+    }
+    all_items
+        .iter()
+        .find(|i| i.title.as_deref() == Some(autosave_title))
+        .map(|i| i.window_id)
+}
+
 /// Partition menu bar items into hidden (left of hidden divider) and visible (right of it).
 /// Uses AppKit horizontal frame spans (works identically on macOS 15 and macOS 26 where
 /// `statusItem.button.window.windowNumber` is a 64-bit proxy ID `0x1_0000_0000` and

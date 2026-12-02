@@ -23,6 +23,7 @@ use crate::click::{self, ClickButton};
 use crate::config::{ClickStrategy, Config};
 use crate::ice_bar::IceBarPanel;
 use crate::menu_bar::{self, HorizontalSpan, MenuBarItem};
+use crate::settings::{self, LayoutSection, LayoutSnapshot, SettingsCallbacks, SettingsController};
 
 const MAIN_AUTOSAVE: &str = "IceRustMain";
 const HIDDEN_AUTOSAVE: &str = "IceRustHidden";
@@ -44,7 +45,9 @@ pub struct AppController {
     main_item: Retained<NSStatusItem>,
     hidden_item: Retained<NSStatusItem>,
     ice_bar: RefCell<IceBarPanel>,
-    /// True when `hidden_item` is expanded to 10_000pt (hiding items to its left).
+    /// Created on demand when Settings / Menu Bar Layout is opened; dropped immediately on close.
+    settings_window: RefCell<Option<Retained<SettingsController>>>,
+    /// True when `hidden_item` is expanded to hide items to its left.
     hiding_active: Cell<bool>,
     /// True while user manually expanded the menu bar to Cmd-drag icons.
     layout_edit_mode: Cell<bool>,
@@ -79,6 +82,7 @@ impl AppController {
             main_item,
             hidden_item,
             ice_bar: RefCell::new(IceBarPanel::new(mtm)),
+            settings_window: RefCell::new(None),
             hiding_active: Cell::new(start_hidden),
             layout_edit_mode: Cell::new(false),
             rehide_timer: RefCell::new(None),
@@ -482,6 +486,190 @@ impl AppController {
         self.apply_hidden_divider_state();
     }
 
+    pub fn update_config(&self, cfg: Config) {
+        *self.config.borrow_mut() = cfg;
+        self.apply_hidden_divider_state();
+    }
+
+    pub fn fetch_layout_snapshot(&self) -> LayoutSnapshot {
+        let own_pid = std::process::id() as i32;
+        let all_items = menu_bar::list_menu_bar_items(false, true);
+        let part = menu_bar::partition_items(
+            &all_items,
+            own_pid,
+            self.main_window_id(),
+            self.hidden_window_id(),
+            self.main_span(),
+            self.hidden_span(),
+        );
+        let auto_invert = self.config.borrow().appearance.auto_invert_dark_icons;
+        settings::capture_layout_snapshot(self.mtm, &part.visible, &part.hidden, auto_invert)
+    }
+
+    pub fn reorder_menu_bar_item(
+        &self,
+        item: MenuBarItem,
+        target_section: LayoutSection,
+        target_index: usize,
+    ) -> Result<String, String> {
+        if !cgs::is_accessibility_trusted() {
+            return Err("请先在「系统设置 → 辅助功能」勾选 IceRust 并重启".to_string());
+        }
+        if !item.is_movable() {
+            return Err(format!("「{}」为系统固定项，不可移动", item.display_name));
+        }
+
+        // Briefly shrink the hidden divider so both sections sit at compact coordinates
+        // and WindowServer reliably accepts Command-drag positioning on macOS 26.
+        let was_hiding = self.hiding_active.get() && !self.layout_edit_mode.get();
+        if was_hiding {
+            self.hiding_active.set(false);
+            self.apply_hidden_divider_state();
+            thread::sleep(Duration::from_millis(60));
+        }
+
+        let move_result = (|| -> Result<String, String> {
+            let own_pid = std::process::id() as i32;
+            let all = menu_bar::list_menu_bar_items(false, true);
+            let main_span = self.main_span();
+            let hidden_span = self.hidden_span();
+            let hidden_wid = menu_bar::find_control_window_id(
+                &all,
+                self.hidden_window_id(),
+                hidden_span,
+                HIDDEN_AUTOSAVE,
+            );
+            let part = menu_bar::partition_items(
+                &all,
+                own_pid,
+                self.main_window_id(),
+                self.hidden_window_id(),
+                main_span,
+                hidden_span,
+            );
+
+            let fresh_item = all
+                .iter()
+                .find(|i| i.window_id == item.window_id)
+                .cloned()
+                .unwrap_or(item);
+
+            let (anchor_wid, right_of): (u32, bool) = match target_section {
+                LayoutSection::Visible => {
+                    let others: Vec<&MenuBarItem> = part
+                        .visible
+                        .iter()
+                        .filter(|i| i.window_id != fresh_item.window_id)
+                        .collect();
+                    if target_index < others.len() {
+                        (others[target_index].window_id, false)
+                    } else if let Some(last_movable) = others.iter().rev().find(|i| i.is_movable()) {
+                        (last_movable.window_id, true)
+                    } else if let Some(hwid) = hidden_wid {
+                        (hwid, true)
+                    } else if let Some(first) = others.first() {
+                        (first.window_id, false)
+                    } else {
+                        return Err("未找到常显区参考锚点窗口".to_string());
+                    }
+                }
+                LayoutSection::Hidden => {
+                    let others: Vec<&MenuBarItem> = part
+                        .hidden
+                        .iter()
+                        .filter(|i| i.window_id != fresh_item.window_id)
+                        .collect();
+                    if target_index < others.len() {
+                        (others[target_index].window_id, false)
+                    } else if let Some(hwid) = hidden_wid {
+                        (hwid, false)
+                    } else if let Some(last) = others.last() {
+                        (last.window_id, true)
+                    } else {
+                        return Err("未找到隐藏分隔符锚点窗口".to_string());
+                    }
+                }
+            };
+
+            click::move_item_relative(&fresh_item, anchor_wid, right_of)?;
+            thread::sleep(Duration::from_millis(60));
+            let sec_name = match target_section {
+                LayoutSection::Visible => "常显区",
+                LayoutSection::Hidden => "隐藏区",
+            };
+            Ok(format!("已将图标移动至{sec_name}"))
+        })();
+
+        if was_hiding {
+            self.hiding_active.set(true);
+            self.apply_hidden_divider_state();
+            thread::sleep(Duration::from_millis(45));
+        }
+
+        move_result
+    }
+
+    pub fn close_settings(&self) {
+        let win_ctrl = self.settings_window.borrow().clone();
+        if let Some(win_ctrl) = win_ctrl {
+            win_ctrl.close_window();
+        }
+    }
+
+    pub fn open_settings(self: &Rc<Self>) {
+        self.close_ice_bar();
+        let existing = self.settings_window.borrow().clone();
+        if let Some(existing) = existing {
+            existing.bring_to_front(self.mtm);
+            return;
+        }
+
+        let weak_fetch = Rc::downgrade(self);
+        let weak_move = Rc::downgrade(self);
+        let weak_get = Rc::downgrade(self);
+        let weak_upd = Rc::downgrade(self);
+        let weak_close = Rc::downgrade(self);
+
+        let callbacks = SettingsCallbacks {
+            fetch_snapshot: Rc::new(move || {
+                weak_fetch
+                    .upgrade()
+                    .map(|c| c.fetch_layout_snapshot())
+                    .unwrap_or(LayoutSnapshot {
+                        visible: Vec::new(),
+                        hidden: Vec::new(),
+                        screen_perm: false,
+                        ax_perm: false,
+                    })
+            }),
+            move_item: Rc::new(move |item, sec, idx| {
+                let Some(ctrl) = weak_move.upgrade() else {
+                    return Err("controller dropped".to_string());
+                };
+                ctrl.reorder_menu_bar_item(item, sec, idx)
+            }),
+            get_config: Rc::new(move || {
+                weak_get
+                    .upgrade()
+                    .map(|c| c.config.borrow().clone())
+                    .unwrap_or_default()
+            }),
+            update_config: Rc::new(move |cfg| {
+                if let Some(ctrl) = weak_upd.upgrade() {
+                    ctrl.update_config(cfg);
+                }
+            }),
+            on_closed: Rc::new(move || {
+                if let Some(ctrl) = weak_close.upgrade() {
+                    *ctrl.settings_window.borrow_mut() = None;
+                }
+            }),
+        };
+
+        let win_ctrl = SettingsController::open(self.mtm, callbacks);
+        *self.settings_window.borrow_mut() = Some(win_ctrl);
+    }
+
     pub fn build_context_menu(&self, target: &AppDelegate) -> Retained<NSMenu> {
         let menu = NSMenu::initWithTitle(NSMenu::alloc(self.mtm), &NSString::from_str("IceRust"));
 
@@ -501,6 +689,15 @@ impl AppController {
             menu.addItem(&item);
         };
 
+        add_item(
+            "Settings & Menu Bar Layout…",
+            sel!(onMenuOpenSettings:),
+            ",",
+            false,
+        );
+
+        menu.addItem(&NSMenuItem::separatorItem(self.mtm));
+
         let bar_title = if self.ice_bar.borrow().is_open() {
             "Hide Ice Bar"
         } else {
@@ -517,13 +714,21 @@ impl AppController {
 
         menu.addItem(&NSMenuItem::separatorItem(self.mtm));
 
-        add_item("Open Config File…", sel!(onMenuOpenConfig:), ",", false);
+        add_item("Open Config File…", sel!(onMenuOpenConfig:), "", false);
         add_item("Reload Config", sel!(onMenuReloadConfig:), "r", false);
 
         if !cgs::has_screen_capture_permission() {
             add_item(
                 "Request Screen Recording Permission…",
                 sel!(onMenuRequestScreenPerm:),
+                "",
+                false,
+            );
+        }
+        if !cgs::is_accessibility_trusted() {
+            add_item(
+                "Request Accessibility Permission…",
+                sel!(onMenuRequestAxPerm:),
                 "",
                 false,
             );
@@ -558,13 +763,14 @@ impl AppController {
 
 pub struct RunOptions {
     pub demo_mode: bool,
+    pub open_settings: bool,
     pub no_hide: bool,
     pub bench_cycle: bool,
 }
 
 pub struct AppDelegateIvars {
     controller: RefCell<Option<Rc<AppController>>>,
-    options: Cell<(bool, bool, bool)>,
+    options: Cell<(bool, bool, bool, bool)>,
 }
 
 define_class!(
@@ -580,7 +786,7 @@ define_class!(
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn application_did_finish_launching(&self, _notification: &NSNotification) {
             let mtm = MainThreadMarker::from(self);
-            let (demo_mode, no_hide, bench_cycle) = self.ivars().options.get();
+            let (demo_mode, open_settings, no_hide, bench_cycle) = self.ivars().options.get();
             let mut cfg = Config::load_or_default();
             if no_hide {
                 cfg.start_hidden = false;
@@ -619,15 +825,35 @@ define_class!(
                     NSTimer::scheduledTimerWithTimeInterval_repeats_block(5.0, false, &close_blk)
                 };
 
+                let ctrl_settings_open = ctrl.clone();
+                let s_open_blk = RcBlock::new(move |_t: std::ptr::NonNull<NSTimer>| {
+                    ctrl_settings_open.open_settings();
+                    eprintln!("[bench] phase=settings_open pid={}", std::process::id());
+                });
+                let _t3 = unsafe {
+                    NSTimer::scheduledTimerWithTimeInterval_repeats_block(7.5, false, &s_open_blk)
+                };
+
+                let ctrl_settings_close = ctrl.clone();
+                let s_close_blk = RcBlock::new(move |_t: std::ptr::NonNull<NSTimer>| {
+                    ctrl_settings_close.close_settings();
+                    eprintln!("[bench] phase=settings_closed pid={}", std::process::id());
+                });
+                let _t4 = unsafe {
+                    NSTimer::scheduledTimerWithTimeInterval_repeats_block(10.0, false, &s_close_blk)
+                };
+
                 let quit_blk = RcBlock::new(move |_t: std::ptr::NonNull<NSTimer>| {
                     eprintln!("[bench] phase=done pid={}", std::process::id());
                     if let Some(m) = MainThreadMarker::new() {
                         NSApplication::sharedApplication(m).terminate(None);
                     }
                 });
-                let _t3 = unsafe {
-                    NSTimer::scheduledTimerWithTimeInterval_repeats_block(11.0, false, &quit_blk)
+                let _t5 = unsafe {
+                    NSTimer::scheduledTimerWithTimeInterval_repeats_block(13.0, false, &quit_blk)
                 };
+            } else if open_settings {
+                ctrl.open_settings();
             } else if demo_mode {
                 ctrl.show_ice_bar(true);
             }
@@ -673,6 +899,13 @@ define_class!(
             }
         }
 
+        #[unsafe(method(onMenuOpenSettings:))]
+        fn on_menu_open_settings(&self, _sender: Option<&AnyObject>) {
+            if let Some(ctrl) = self.ivars().controller.borrow().clone() {
+                ctrl.open_settings();
+            }
+        }
+
         #[unsafe(method(onMenuToggleBar:))]
         fn on_menu_toggle_bar(&self, _sender: Option<&AnyObject>) {
             if let Some(ctrl) = self.ivars().controller.borrow().clone() {
@@ -713,6 +946,11 @@ define_class!(
             cgs::request_screen_capture_permission();
         }
 
+        #[unsafe(method(onMenuRequestAxPerm:))]
+        fn on_menu_request_ax_perm(&self, _sender: Option<&AnyObject>) {
+            cgs::request_accessibility_permission();
+        }
+
         #[unsafe(method(onMenuQuit:))]
         fn on_menu_quit(&self, _sender: Option<&AnyObject>) {
             let mtm = MainThreadMarker::from(self);
@@ -728,7 +966,12 @@ impl AppDelegate {
     pub fn new(mtm: MainThreadMarker, opts: RunOptions) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(AppDelegateIvars {
             controller: RefCell::new(None),
-            options: Cell::new((opts.demo_mode, opts.no_hide, opts.bench_cycle)),
+            options: Cell::new((
+                opts.demo_mode,
+                opts.open_settings,
+                opts.no_hide,
+                opts.bench_cycle,
+            )),
         });
         unsafe { msg_send![super(this), init] }
     }

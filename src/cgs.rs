@@ -91,6 +91,23 @@ pub fn cg_rect_null() -> CGRect {
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrustedWithOptions(options: Option<&CFDictionary>) -> bool;
+    static kAXTrustedCheckOptionPrompt: &'static CFString;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    static kCFBooleanTrue: *const c_void;
+    static kCFTypeDictionaryKeyCallBacks: c_void;
+    static kCFTypeDictionaryValueCallBacks: c_void;
+    fn CFDictionaryCreate(
+        allocator: Option<&objc2_core_foundation::CFAllocator>,
+        keys: *const *const c_void,
+        values: *const *const c_void,
+        num_values: isize,
+        key_callbacks: *const c_void,
+        value_callbacks: *const c_void,
+    ) -> *mut CFDictionary;
 }
 
 #[derive(Debug, Clone)]
@@ -124,6 +141,29 @@ pub fn main_display_bounds() -> CGRect {
 
 pub fn is_accessibility_trusted() -> bool {
     unsafe { AXIsProcessTrusted() }
+}
+
+/// Prompts macOS Accessibility TCC dialog and opens System Settings → Privacy → Accessibility.
+pub fn request_accessibility_permission() {
+    unsafe {
+        let keys: [*const c_void; 1] = [(kAXTrustedCheckOptionPrompt as *const CFString).cast()];
+        let vals: [*const c_void; 1] = [kCFBooleanTrue];
+        let raw_dict = CFDictionaryCreate(
+            kCFAllocatorDefault,
+            keys.as_ptr(),
+            vals.as_ptr(),
+            1,
+            &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks,
+        );
+        if let Some(nn) = NonNull::new(raw_dict) {
+            let dict = CFRetained::from_raw(nn);
+            let _ = AXIsProcessTrustedWithOptions(Some(&dict));
+        }
+    }
+    let _ = Command::new("open")
+        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+        .spawn();
 }
 
 pub fn warp_mouse(point: CGPoint) {

@@ -103,16 +103,67 @@ impl Config {
         }
     }
 
+    pub fn save(&self) -> Result<PathBuf, String> {
+        let path = Self::config_path().ok_or_else(|| "HOME not set".to_string())?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create config dir failed: {e}"))?;
+        }
+        let text =
+            toml::to_string_pretty(self).map_err(|e| format!("serialize config failed: {e}"))?;
+        fs::write(&path, text).map_err(|e| format!("write config failed: {e}"))?;
+        Ok(path)
+    }
+
     pub fn ensure_default_file() -> Option<PathBuf> {
         let path = Self::config_path()?;
         if !path.exists() {
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            if let Ok(text) = toml::to_string_pretty(&Self::default()) {
-                let _ = fs::write(&path, text);
-            }
+            let _ = Self::default().save();
         }
         Some(path)
     }
+}
+
+pub fn launch_agent_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join("Library/LaunchAgents/dev.wstki.IceRust.plist"))
+}
+
+pub fn is_launch_at_login_enabled() -> bool {
+    launch_agent_path().is_some_and(|p| p.exists())
+}
+
+pub fn set_launch_at_login(enabled: bool) -> Result<(), String> {
+    let path = launch_agent_path().ok_or_else(|| "HOME not set".to_string())?;
+    if !enabled {
+        if path.exists() {
+            fs::remove_file(&path).map_err(|e| format!("remove LaunchAgent failed: {e}"))?;
+        }
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create LaunchAgents dir failed: {e}"))?;
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let exe_str = exe.to_string_lossy();
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>dev.wstki.IceRust</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{exe_str}</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+</dict>
+</plist>
+"#
+    );
+    fs::write(&path, plist).map_err(|e| format!("write LaunchAgent failed: {e}"))?;
+    Ok(())
 }

@@ -75,4 +75,8 @@ fi
 
 BIN_SIZE="$(du -sh "$MACOS_DIR/$APP_NAME" | awk '{print $1}')"
 APP_SIZE="$(du -sh "$APP_DIR" | awk '{print $1}')"
-echo "Built $APP_DIR (binary: $BIN_SIZE, bundle: $APP_SIZE, id: $BUNDLE_ID)"
+SIGN_LABEL="ad-hoc (TCC resets on rebuild; run ./scripts/setup-signing.sh once for persistent TCC)"
+if [[ "$SIGN_IDENTITY" != "-" ]]; then
+  SIGN_LABEL="certificate '${SIGN_IDENTITY}' (persistent TCC)"
+fi
+echo "Built $APP_DIR (binary: $BIN_SIZE, bundle: $APP_SIZE, id: $BUNDLE_ID, sign: $SIGN_LABEL)"

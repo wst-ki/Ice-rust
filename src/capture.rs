@@ -297,17 +297,25 @@ pub fn adapt_dark_icons_for_dark_pill(captured: &mut [CapturedItem]) {
             let chroma = r.max(g).max(bl) - r.min(g).min(bl);
             let luma = 0.299 * r + 0.587 * g + 0.114 * bl;
 
-            if chroma <= 48.0 && luma < 165.0 {
-                let w_chroma = ((48.0 - chroma) / 24.0).clamp(0.0, 1.0);
-                let w_luma = ((165.0 - luma) / 45.0).clamp(0.0, 1.0);
+            if chroma <= 54.0 && luma < 175.0 {
+                let w_chroma = ((54.0 - chroma) / 26.0).clamp(0.0, 1.0);
+                let w_luma = ((175.0 - luma) / 48.0).clamp(0.0, 1.0);
                 let w = w_chroma * w_luma;
-                let inv = (252.0 - luma * 0.85).clamp(185.0, 252.0);
+                let inv = (254.0 - luma * 0.65).clamp(200.0, 254.0);
                 let nr = r + (inv - r) * w;
                 let ng = g + (inv - g) * w;
                 let nb = bl + (inv - bl) * w;
-                px[0] = ((nr * af / 255.0).round() as u32).min(a as u32) as u8;
-                px[1] = ((ng * af / 255.0).round() as u32).min(a as u32) as u8;
-                px[2] = ((nb * af / 255.0).round() as u32).min(a as u32) as u8;
+                // Mild alpha lift for thin dark monochrome strokes so subtle outline icons remain crisp.
+                let new_a = if luma < 95.0 && a >= 24 && a <= 220 && w > 0.6 {
+                    (((af / 255.0).powf(0.78) * 255.0).round() as u32).min(255) as u8
+                } else {
+                    a
+                };
+                let naf = new_a as f64;
+                px[0] = ((nr * naf / 255.0).round() as u32).min(new_a as u32) as u8;
+                px[1] = ((ng * naf / 255.0).round() as u32).min(new_a as u32) as u8;
+                px[2] = ((nb * naf / 255.0).round() as u32).min(new_a as u32) as u8;
+                px[3] = new_a;
             }
         }
         if let Some(new_img) = image_from_rgba8(&buf) {

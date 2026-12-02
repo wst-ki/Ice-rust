@@ -5,6 +5,7 @@ mod click;
 mod config;
 mod ice_bar;
 mod menu_bar;
+mod settings;
 
 use std::env;
 
@@ -99,6 +100,7 @@ fn main() {
         println!("  ice-rust --probe         Inspect permissions & active-space menu bar items");
         println!("  ice-rust --capture-test  Probe + single-frame capture benchmark");
         println!("  ice-rust --demo-bar      Start agent and immediately open preview Ice Bar");
+        println!("  ice-rust --settings      Start agent and immediately open Settings & Layout window");
         println!("  ice-rust --bench-cycle   Run idle -> open Ice Bar -> close lifecycle for vmmap profiling");
         return;
     }
@@ -118,6 +120,7 @@ fn main() {
 
     let opts = app::RunOptions {
         demo_mode: args.iter().any(|a| a == "--demo-bar"),
+        open_settings: args.iter().any(|a| a == "--settings"),
         no_hide: args.iter().any(|a| a == "--no-hide"),
         bench_cycle: args.iter().any(|a| a == "--bench-cycle"),
     };
