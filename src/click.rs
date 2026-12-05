@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -7,7 +8,7 @@ use objc2_core_graphics::{
     CGEventSuppressionState, CGEventTapLocation, CGEventType, CGMouseButton, CGWindowID,
 };
 
-use crate::cgs;
+use crate::cgs::{self, RawWindowInfo};
 use crate::menu_bar::MenuBarItem;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,14 +302,79 @@ pub fn move_item_relative(
     }
 }
 
-/// Checks whether a target process currently has a popup/menu window visible on screen
-/// that was not present in `baseline_window_ids`.
-pub fn has_new_popup_window(pid: i32, baseline_window_ids: &[CGWindowID]) -> bool {
-    let status_level = cgs::status_window_level();
-    cgs::on_screen_windows_for_pid(pid).into_iter().any(|w| {
-        !baseline_window_ids.contains(&w.window_id)
-            && w.layer >= status_level
-            && w.frame.size.width > 10.0
-            && w.frame.size.height > 10.0
-    })
+/// Returns true if `w` looks like a menu bar item's opened menu, popover, or compact tray panel.
+/// Works on macOS 26 where status items report `owner_pid == ControlCenter` while their opened
+/// menus/popovers belong to the real app's PID.
+fn is_candidate_popup(w: &RawWindowInfo, own_pid: i32, status_level: i32) -> bool {
+    if w.owner_pid == own_pid || w.alpha <= 0.01 || w.layer < 0 {
+        return false;
+    }
+    if w.frame.size.width < 36.0 || w.frame.size.height < 24.0 {
+        return false;
+    }
+    // Exclude layer-25 status bar strip icons along the top menu bar.
+    if w.layer == status_level && w.frame.origin.y <= 4.0 && w.frame.size.height <= 46.0 {
+        return false;
+    }
+    if w.layer > 0 {
+        // NSMenu (layer 101), NSPopover/MenuBarExtra (layer 25, height > 46), floating/modal panels.
+        return true;
+    }
+    // Layer-0 compact dropdowns anchored directly beneath the menu bar (some Electron/custom trays),
+    // while ignoring large normal application windows so they don't hold the icon indefinitely.
+    w.frame.origin.y <= 55.0 && w.frame.size.width <= 600.0 && w.frame.size.height <= 750.0
+}
+
+/// Tracks popup/menu/popover windows opened after clicking a menu bar item across all processes.
+pub struct PopupTracker {
+    own_pid: i32,
+    status_level: i32,
+    baseline_wids: HashSet<CGWindowID>,
+    tracked_wids: HashSet<CGWindowID>,
+    tracked_pids: HashSet<i32>,
+    saw_popup: bool,
+}
+
+impl PopupTracker {
+    pub fn capture_baseline(own_pid: i32) -> Self {
+        let baseline_wids: HashSet<CGWindowID> =
+            cgs::on_screen_window_ids().into_iter().collect();
+        Self {
+            own_pid,
+            status_level: cgs::status_window_level(),
+            baseline_wids,
+            tracked_wids: HashSet::new(),
+            tracked_pids: HashSet::new(),
+            saw_popup: false,
+        }
+    }
+
+    pub fn saw_popup(&self) -> bool {
+        self.saw_popup
+    }
+
+    /// Scans currently on-screen windows and returns `true` while any detected popup/menu/submenu
+    /// remains visible.
+    pub fn is_popup_open(&mut self) -> bool {
+        let on_screen = cgs::all_on_screen_windows();
+        let mut any_open = false;
+
+        for w in &on_screen {
+            if self.tracked_wids.contains(&w.window_id) {
+                any_open = true;
+                continue;
+            }
+            if !self.baseline_wids.contains(&w.window_id)
+                && is_candidate_popup(w, self.own_pid, self.status_level)
+            {
+                if !self.saw_popup || self.tracked_pids.contains(&w.owner_pid) {
+                    self.saw_popup = true;
+                    self.tracked_wids.insert(w.window_id);
+                    self.tracked_pids.insert(w.owner_pid);
+                    any_open = true;
+                }
+            }
+        }
+        any_open
+    }
 }

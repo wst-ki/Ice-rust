@@ -19,7 +19,7 @@ use objc2_foundation::{
 
 use crate::capture;
 use crate::cgs;
-use crate::click::{self, ClickButton};
+use crate::click::{self, ClickButton, PopupTracker};
 use crate::config::{ClickStrategy, Config};
 use crate::ice_bar::IceBarPanel;
 use crate::menu_bar::{self, HorizontalSpan, MenuBarItem};
@@ -27,6 +27,13 @@ use crate::settings::{self, LayoutSection, LayoutSnapshot, SettingsCallbacks, Se
 
 const MAIN_AUTOSAVE: &str = "IceRustMain";
 const HIDDEN_AUTOSAVE: &str = "IceRustHidden";
+
+struct TempShownState {
+    item: MenuBarItem,
+    /// Prioritized `(target_wid, right_of)` return anchors to restore `item` to its exact
+    /// original hidden slot without expanding the hidden divider.
+    return_anchors: Vec<(u32, bool)>,
+}
 
 /// Returns a minimal divider length wide enough to push all left items offscreen on every display
 /// without allocating a giant 10,000pt Retina backing texture (~100 MB peak on macOS 26).
@@ -51,6 +58,10 @@ pub struct AppController {
     hiding_active: Cell<bool>,
     /// True while user manually expanded the menu bar to Cmd-drag icons.
     layout_edit_mode: Cell<bool>,
+    /// Currently temporarily shown hidden item awaiting popup dismissal to return to its slot.
+    temp_shown: RefCell<Option<TempShownState>>,
+    /// One-shot timer deferring synthetic click by ~25ms after mouseUp/panel close.
+    pending_click_timer: RefCell<Option<Retained<NSTimer>>>,
     /// Temporary timer waiting for a clicked hidden item's popup menu to dismiss before rehiding.
     rehide_timer: RefCell<Option<Retained<NSTimer>>>,
 }
@@ -85,6 +96,8 @@ impl AppController {
             settings_window: RefCell::new(None),
             hiding_active: Cell::new(start_hidden),
             layout_edit_mode: Cell::new(false),
+            temp_shown: RefCell::new(None),
+            pending_click_timer: RefCell::new(None),
             rehide_timer: RefCell::new(None),
         });
 
@@ -216,6 +229,13 @@ impl AppController {
             self.hiding_active.set(next);
             self.apply_hidden_divider_state();
             return;
+        }
+
+        // If a previously clicked hidden item is still temporarily shown in the visible bar,
+        // return it cleanly to its original slot first so the Ice Bar shows the complete hidden row.
+        if self.temp_shown.borrow().is_some() {
+            self.return_temp_shown_now();
+            thread::sleep(Duration::from_millis(35));
         }
 
         let own_pid = std::process::id() as i32;
@@ -359,19 +379,85 @@ impl AppController {
         );
     }
 
+    pub fn return_temp_shown_now(&self) {
+        if let Some(old) = self.rehide_timer.borrow_mut().take() {
+            old.invalidate();
+        }
+        let Some(state) = self.temp_shown.borrow_mut().take() else {
+            return;
+        };
+
+        let is_hidden_now = |wid: u32| {
+            let cur_hidden_min_x = self.hidden_span().map(|s| s.min_x).unwrap_or(0.0);
+            cgs::window_frame(wid)
+                .map(|f| f.origin.x + f.size.width <= cur_hidden_min_x + 2.0 || f.origin.x < 0.0)
+                .unwrap_or(true)
+        };
+
+        if is_hidden_now(state.item.window_id) {
+            return;
+        }
+
+        for &(anchor_wid, right_of) in &state.return_anchors {
+            if cgs::window_frame(anchor_wid).is_none() {
+                continue;
+            }
+            if click::move_item_relative(&state.item, anchor_wid, right_of).is_ok()
+                && is_hidden_now(state.item.window_id)
+            {
+                cgs::log_line(&format!(
+                    "temp_move return ok: wid={} via anchor={} right_of={}",
+                    state.item.window_id, anchor_wid, right_of
+                ));
+                return;
+            }
+        }
+
+        // Last-resort lookup of the live IceRustHidden divider window ID.
+        let all = menu_bar::list_menu_bar_items(false, true);
+        if let Some(hwid) = menu_bar::find_control_window_id(
+            &all,
+            self.hidden_window_id(),
+            self.hidden_span(),
+            HIDDEN_AUTOSAVE,
+        ) {
+            let _ = click::move_item_relative(&state.item, hwid, false);
+        }
+    }
+
     fn handle_ice_bar_item_click(self: &Rc<Self>, item: MenuBarItem, button: ClickButton) {
-        // Always release Ice Bar image buffers immediately before clicking through.
+        // Release Ice Bar image buffers immediately before clicking through.
         self.close_ice_bar();
 
+        if let Some(old) = self.pending_click_timer.borrow_mut().take() {
+            old.invalidate();
+        }
+
+        // Wait 25ms on the main run loop so physical mouseUp finishes settling and the Ice Bar
+        // panel has completely ordered out before posting synthetic move/click events.
+        let weak_self = Rc::downgrade(self);
+        let blk = RcBlock::new(move |_t: std::ptr::NonNull<NSTimer>| {
+            if let Some(ctrl) = weak_self.upgrade() {
+                ctrl.pending_click_timer.borrow_mut().take();
+                ctrl.perform_ice_bar_item_click(item.clone(), button);
+            }
+        });
+        let timer = unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.025, false, &blk)
+        };
+        *self.pending_click_timer.borrow_mut() = Some(timer);
+    }
+
+    fn perform_ice_bar_item_click(self: &Rc<Self>, item: MenuBarItem, button: ClickButton) {
         if !cgs::is_accessibility_trusted() {
-            eprintln!(
-                "[ice-rust] Accessibility permission required to forward clicks to '{}'",
+            cgs::log_line(&format!(
+                "Accessibility permission required to forward clicks to '{}'",
                 item.display_name
-            );
+            ));
         }
 
         let strategy = self.config.borrow().click_strategy;
-        let max_wait_secs = self.config.borrow().temp_show_rehide_secs.clamp(2.0, 30.0);
+        let rehide_secs = self.config.borrow().temp_show_rehide_secs.clamp(2.0, 30.0);
 
         // If item is already visibly positioned on the main display, click it directly.
         let display = cgs::main_display_bounds();
@@ -387,52 +473,155 @@ impl AppController {
 
         match strategy {
             ClickStrategy::ExpandClick => {
-                self.expand_and_click_item(item, button, max_wait_secs);
+                self.expand_and_click_item(item, button, rehide_secs);
             }
             ClickStrategy::TempMove => {
-                // Find leftmost on-screen visible item as temporary anchor; fallback to ExpandClick if unavailable.
-                let own_pid = std::process::id() as i32;
-                let all = menu_bar::list_menu_bar_items(false, true);
-                let part = menu_bar::partition_items(
-                    &all,
-                    own_pid,
-                    self.main_window_id(),
-                    self.hidden_window_id(),
-                    self.main_span(),
-                    self.hidden_span(),
-                );
-                let anchor = part
-                    .visible
-                    .into_iter()
-                    .find(|i| i.frame.origin.x >= display.origin.x);
-                if let Some(anchor_item) = anchor {
-                    let baseline_wids: Vec<u32> = cgs::on_screen_windows_for_pid(item.owner_pid)
-                        .into_iter()
-                        .map(|w| w.window_id)
-                        .collect();
-                    let hidden_wid = self.hidden_window_id();
-                    if click::move_item_relative(&item, anchor_item.window_id, false).is_ok() {
-                        let _ = click::click_item_at_current_frame(&item, button);
-                        self.schedule_rehide_after_popup(
-                            item.owner_pid,
-                            baseline_wids,
-                            max_wait_secs,
-                            Some((item, hidden_wid)),
-                        );
-                        return;
-                    }
+                if !self.temp_move_and_click_item(item.clone(), button, rehide_secs) {
+                    self.expand_and_click_item(item, button, rehide_secs);
                 }
-                self.expand_and_click_item(item, button, max_wait_secs);
             }
         }
     }
 
-    fn expand_and_click_item(self: &Rc<Self>, item: MenuBarItem, button: ClickButton, max_wait_secs: f64) {
+    /// Moves ONLY the clicked hidden item into the visible section (immediately next to `≡`),
+    /// leaving the hidden divider expanded so none of the other hidden items bounce back to the
+    /// top menu bar. Returns `false` if moving failed so the caller can fall back to ExpandClick.
+    fn temp_move_and_click_item(
+        self: &Rc<Self>,
+        item: MenuBarItem,
+        button: ClickButton,
+        rehide_secs: f64,
+    ) -> bool {
+        if !item.is_movable() {
+            return false;
+        }
+        if self.temp_shown.borrow().is_some() {
+            self.return_temp_shown_now();
+            thread::sleep(Duration::from_millis(35));
+        }
+
+        let own_pid = std::process::id() as i32;
+        let display = cgs::main_display_bounds();
+        let all = menu_bar::list_menu_bar_items(false, true);
+        let main_span = self.main_span();
+        let hidden_span = self.hidden_span();
+        let main_wid = menu_bar::find_control_window_id(
+            &all,
+            self.main_window_id(),
+            main_span,
+            MAIN_AUTOSAVE,
+        );
+        let hidden_wid = menu_bar::find_control_window_id(
+            &all,
+            self.hidden_window_id(),
+            hidden_span,
+            HIDDEN_AUTOSAVE,
+        );
+        let part = menu_bar::partition_items(
+            &all,
+            own_pid,
+            self.main_window_id(),
+            self.hidden_window_id(),
+            main_span,
+            hidden_span,
+        );
+
+        let fresh_item = part
+            .hidden
+            .iter()
+            .find(|i| i.window_id == item.window_id)
+            .cloned()
+            .or_else(|| all.iter().find(|i| i.window_id == item.window_id).cloned())
+            .unwrap_or(item);
+
+        // Build exact-position return anchor chain before moving the item out.
+        let mut return_anchors: Vec<(u32, bool)> = Vec::with_capacity(3);
+        if let Some(pos) = part
+            .hidden
+            .iter()
+            .position(|i| i.window_id == fresh_item.window_id)
+        {
+            if pos + 1 < part.hidden.len() {
+                return_anchors.push((part.hidden[pos + 1].window_id, false));
+            }
+            if pos > 0 {
+                return_anchors.push((part.hidden[pos - 1].window_id, true));
+            }
+        }
+        if let Some(hwid) = hidden_wid {
+            return_anchors.push((hwid, false));
+        }
+
+        // Pick an onscreen anchor right next to IceRustMain (`≡`), ensuring clearance to the right
+        // of the center notch on MacBook displays.
+        let notch_right_x = display.origin.x + display.size.width * 0.5 + 110.0;
+        let target_anchor: Option<(u32, bool)> = main_wid
+            .filter(|&mwid| {
+                cgs::window_frame(mwid)
+                    .map(|f| f.origin.x - fresh_item.frame.size.width > notch_right_x)
+                    .unwrap_or(true)
+            })
+            .map(|mwid| (mwid, false))
+            .or_else(|| {
+                part.visible
+                    .iter()
+                    .find(|i| {
+                        i.frame.origin.x >= display.origin.x
+                            && i.frame.origin.x - fresh_item.frame.size.width > notch_right_x
+                    })
+                    .map(|i| (i.window_id, false))
+            })
+            .or_else(|| main_wid.map(|mwid| (mwid, false)))
+            .or_else(|| {
+                part.visible
+                    .iter()
+                    .find(|i| i.frame.origin.x >= display.origin.x)
+                    .map(|i| (i.window_id, false))
+            });
+
+        let Some((anchor_wid, anchor_right_of)) = target_anchor else {
+            cgs::log_line("temp_move: no visible anchor found; falling back to ExpandClick");
+            return false;
+        };
+
+        if let Err(err) = click::move_item_relative(&fresh_item, anchor_wid, anchor_right_of) {
+            cgs::log_line(&format!("temp_move show failed: {err}; falling back to ExpandClick"));
+            return false;
+        }
+
+        // Verify the item actually arrived onscreen before clicking.
+        let onscreen = cgs::window_frame(fresh_item.window_id)
+            .map(|f| {
+                f.origin.x >= display.origin.x
+                    && f.origin.x + f.size.width <= display.origin.x + display.size.width + 2.0
+            })
+            .unwrap_or(false);
+        if !onscreen {
+            cgs::log_line(&format!(
+                "temp_move wid={} remained offscreen after move; falling back to ExpandClick",
+                fresh_item.window_id
+            ));
+            return false;
+        }
+
+        // Snapshot on-screen windows AFTER moving and BEFORE clicking so popup detection ignores
+        // the status bar windows that shifted during the move.
+        let tracker = PopupTracker::capture_baseline(own_pid);
+        if let Err(err) = click::click_item_at_current_frame(&fresh_item, button) {
+            cgs::log_line(&format!("temp_move click failed: {err}"));
+        }
+
+        *self.temp_shown.borrow_mut() = Some(TempShownState {
+            item: fresh_item,
+            return_anchors,
+        });
+        self.schedule_rehide_after_popup(tracker, rehide_secs, true);
+        true
+    }
+
+    fn expand_and_click_item(self: &Rc<Self>, item: MenuBarItem, button: ClickButton, rehide_secs: f64) {
         let was_hiding = self.hiding_active.get();
-        let baseline_wids: Vec<u32> = cgs::on_screen_windows_for_pid(item.owner_pid)
-            .into_iter()
-            .map(|w| w.window_id)
-            .collect();
+        let own_pid = std::process::id() as i32;
 
         if was_hiding {
             self.hiding_active.set(false);
@@ -440,27 +629,29 @@ impl AppController {
             thread::sleep(Duration::from_millis(45));
         }
 
+        let tracker = PopupTracker::capture_baseline(own_pid);
         if let Err(err) = click::click_item_at_current_frame(&item, button) {
-            eprintln!("[ice-rust] click forwarding failed: {err}");
+            cgs::log_line(&format!("click forwarding failed: {err}"));
         }
 
         if was_hiding && !self.layout_edit_mode.get() {
-            self.schedule_rehide_after_popup(item.owner_pid, baseline_wids, max_wait_secs, None);
+            self.schedule_rehide_after_popup(tracker, rehide_secs, false);
         }
     }
 
     fn schedule_rehide_after_popup(
         self: &Rc<Self>,
-        target_pid: i32,
-        baseline_wids: Vec<u32>,
-        max_wait_secs: f64,
-        return_move: Option<(MenuBarItem, Option<u32>)>,
+        tracker: PopupTracker,
+        rehide_secs: f64,
+        is_temp_move: bool,
     ) {
         if let Some(old) = self.rehide_timer.borrow_mut().take() {
             old.invalidate();
         }
         let start = Instant::now();
-        let saw_popup = Cell::new(false);
+        let tracker = RefCell::new(tracker);
+        let closed_ticks = Cell::new(0u8);
+        let no_popup_wait = rehide_secs.clamp(2.2, 4.0);
         let weak_self = Rc::downgrade(self);
 
         let block = RcBlock::new(move |timer_ptr: std::ptr::NonNull<NSTimer>| {
@@ -470,18 +661,34 @@ impl AppController {
                 return;
             };
             let elapsed = start.elapsed().as_secs_f64();
-            let popup_open = click::has_new_popup_window(target_pid, &baseline_wids);
-            if popup_open {
-                saw_popup.set(true);
-            }
-            let should_finish = (saw_popup.get() && !popup_open)
-                || (!saw_popup.get() && elapsed >= 1.2)
-                || elapsed >= max_wait_secs;
+            let mouse_down = cgs::any_mouse_button_down();
+            let (saw_popup, popup_open) = {
+                let mut tr = tracker.borrow_mut();
+                let open = tr.is_popup_open();
+                (tr.saw_popup(), open)
+            };
+
+            let should_finish = if mouse_down {
+                closed_ticks.set(0);
+                false
+            } else if saw_popup {
+                if popup_open {
+                    closed_ticks.set(0);
+                    elapsed >= 300.0
+                } else {
+                    let ticks = closed_ticks.get().saturating_add(1);
+                    closed_ticks.set(ticks);
+                    ticks >= 2
+                }
+            } else {
+                elapsed >= no_popup_wait
+            };
+
             if should_finish {
                 timer.invalidate();
                 ctrl.rehide_timer.borrow_mut().take();
-                if let Some((ref moved_item, Some(hwid))) = return_move {
-                    let _ = click::move_item_relative(moved_item, hwid, false);
+                if is_temp_move {
+                    ctrl.return_temp_shown_now();
                 } else if !ctrl.layout_edit_mode.get() {
                     ctrl.hiding_active.set(true);
                     ctrl.apply_hidden_divider_state();
@@ -489,12 +696,13 @@ impl AppController {
             }
         });
 
-        let timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.25, true, &block) };
+        let timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.20, true, &block) };
         *self.rehide_timer.borrow_mut() = Some(timer);
     }
 
     pub fn toggle_layout_edit_mode(&self) {
         self.close_ice_bar();
+        self.return_temp_shown_now();
         let next = !self.layout_edit_mode.get();
         self.layout_edit_mode.set(next);
         if !next {
@@ -664,6 +872,7 @@ impl AppController {
 
     pub fn open_settings(self: &Rc<Self>) {
         self.close_ice_bar();
+        self.return_temp_shown_now();
         let existing = self.settings_window.borrow().clone();
         if let Some(existing) = existing {
             existing.bring_to_front(self.mtm);
@@ -917,6 +1126,14 @@ define_class!(
             }
             *self.ivars().controller.borrow_mut() = Some(ctrl);
         }
+
+        #[unsafe(method(applicationWillTerminate:))]
+        fn application_will_terminate(&self, _notification: &NSNotification) {
+            if let Some(ctrl) = self.ivars().controller.borrow().clone() {
+                ctrl.close_ice_bar();
+                ctrl.return_temp_shown_now();
+            }
+        }
     }
 
     impl AppDelegate {
@@ -1034,6 +1251,7 @@ define_class!(
             let mtm = MainThreadMarker::from(self);
             if let Some(ctrl) = self.ivars().controller.borrow().clone() {
                 ctrl.close_ice_bar();
+                ctrl.return_temp_shown_now();
             }
             NSApplication::sharedApplication(mtm).terminate(None);
         }

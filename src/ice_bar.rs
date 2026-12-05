@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
 use std::rc::Rc;
+use std::time::Instant;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -65,6 +66,9 @@ struct ItemViewIvars {
     on_click: RefCell<Option<ItemClickCallback>>,
     hover_rgba: Cell<[f64; 4]>,
     hovered: Cell<bool>,
+    pressed: Cell<bool>,
+    left_down: Cell<Option<(Instant, NSPoint)>>,
+    right_down: Cell<Option<(Instant, NSPoint)>>,
 }
 
 define_class!(
@@ -83,23 +87,58 @@ define_class!(
         #[unsafe(method(mouseEntered:))]
         fn mouse_entered(&self, _event: &NSEvent) {
             self.ivars().hovered.set(true);
-            self.apply_hover_bg(true);
+            self.apply_hover_bg();
         }
 
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _event: &NSEvent) {
             self.ivars().hovered.set(false);
-            self.apply_hover_bg(false);
+            self.ivars().pressed.set(false);
+            self.apply_hover_bg();
         }
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, _event: &NSEvent) {
-            self.trigger_click(ClickButton::Left);
+            self.ivars()
+                .left_down
+                .set(Some((Instant::now(), NSEvent::mouseLocation())));
+            self.ivars().pressed.set(true);
+            self.apply_hover_bg();
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, _event: &NSEvent) {
+            self.ivars().pressed.set(false);
+            self.apply_hover_bg();
+            if let Some((t, loc)) = self.ivars().left_down.take() {
+                let now_loc = NSEvent::mouseLocation();
+                let dist = (now_loc.x - loc.x).hypot(now_loc.y - loc.y);
+                if t.elapsed().as_secs_f64() < 0.6 && dist < 8.0 {
+                    self.trigger_click(ClickButton::Left);
+                }
+            }
         }
 
         #[unsafe(method(rightMouseDown:))]
         fn right_mouse_down(&self, _event: &NSEvent) {
-            self.trigger_click(ClickButton::Right);
+            self.ivars()
+                .right_down
+                .set(Some((Instant::now(), NSEvent::mouseLocation())));
+            self.ivars().pressed.set(true);
+            self.apply_hover_bg();
+        }
+
+        #[unsafe(method(rightMouseUp:))]
+        fn right_mouse_up(&self, _event: &NSEvent) {
+            self.ivars().pressed.set(false);
+            self.apply_hover_bg();
+            if let Some((t, loc)) = self.ivars().right_down.take() {
+                let now_loc = NSEvent::mouseLocation();
+                let dist = (now_loc.x - loc.x).hypot(now_loc.y - loc.y);
+                if t.elapsed().as_secs_f64() < 0.6 && dist < 8.0 {
+                    self.trigger_click(ClickButton::Right);
+                }
+            }
         }
     }
 );
@@ -117,6 +156,9 @@ impl IceBarItemView {
             on_click: RefCell::new(Some(on_click)),
             hover_rgba: Cell::new(hover_rgba),
             hovered: Cell::new(false),
+            pressed: Cell::new(false),
+            left_down: Cell::new(None),
+            right_down: Cell::new(None),
         });
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         view.setWantsLayer(true);
@@ -147,11 +189,14 @@ impl IceBarItemView {
         view
     }
 
-    fn apply_hover_bg(&self, hovered: bool) {
+    fn apply_hover_bg(&self) {
         if let Some(layer) = self.layer() {
-            if hovered {
+            let hovered = self.ivars().hovered.get();
+            let pressed = self.ivars().pressed.get();
+            if pressed || hovered {
                 let [r, g, b, a] = self.ivars().hover_rgba.get();
-                let color = NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a);
+                let alpha = if pressed { (a + 0.12).min(0.45) } else { a };
+                let color = NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, alpha);
                 let cg = color.CGColor();
                 layer.setBackgroundColor(Some(&cg));
             } else {

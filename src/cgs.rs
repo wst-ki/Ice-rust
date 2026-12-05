@@ -541,6 +541,27 @@ pub fn request_screen_capture_permission() {
     }
 }
 
+pub fn all_on_screen_windows() -> Vec<RawWindowInfo> {
+    let wids = get_on_screen_window_list();
+    describe_windows(&wids)
+}
+
+pub fn on_screen_window_ids() -> Vec<CGWindowID> {
+    get_on_screen_window_list()
+}
+
+pub fn any_mouse_button_down() -> bool {
+    use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGMouseButton};
+    CGEventSource::button_state(
+        CGEventSourceStateID::CombinedSessionState,
+        CGMouseButton::Left,
+    ) || CGEventSource::button_state(
+        CGEventSourceStateID::CombinedSessionState,
+        CGMouseButton::Right,
+    )
+}
+
+#[allow(dead_code)]
 pub fn on_screen_windows_for_pid(pid: i32) -> Vec<RawWindowInfo> {
     let wids = get_on_screen_window_list();
     describe_windows(&wids)

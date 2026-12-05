@@ -77,7 +77,7 @@ impl Default for Config {
             show_divider_when_expanded: true,
             start_hidden: true,
             bar_location: BarLocation::IceIcon,
-            click_strategy: ClickStrategy::ExpandClick,
+            click_strategy: ClickStrategy::TempMove,
             temp_show_rehide_secs: 8.0,
             appearance: BarAppearance::default(),
         }

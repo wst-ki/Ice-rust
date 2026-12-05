@@ -1190,14 +1190,14 @@ impl SettingsController {
 
         let pop_clk = NSPopUpButton::initWithFrame_pullsDown(
             NSPopUpButton::alloc(mtm),
-            NSRect::new(NSPoint::new(left + 135.0, y), NSSize::new(220.0, 26.0)),
+            NSRect::new(NSPoint::new(left + 135.0, y), NSSize::new(240.0, 26.0)),
             false,
         );
-        pop_clk.addItemWithTitle(&NSString::from_str("瞬时展开菜单栏并点击（稳）"));
-        pop_clk.addItemWithTitle(&NSString::from_str("临时移入可见区点击（原版风格）"));
+        pop_clk.addItemWithTitle(&NSString::from_str("单图标临时移入（不展开菜单栏，推荐）"));
+        pop_clk.addItemWithTitle(&NSString::from_str("展开整个菜单栏后点击（兼容模式）"));
         let clk_idx = match cfg.click_strategy {
-            ClickStrategy::ExpandClick => 0,
-            ClickStrategy::TempMove => 1,
+            ClickStrategy::TempMove => 0,
+            ClickStrategy::ExpandClick => 1,
         };
         pop_clk.selectItemAtIndex(clk_idx);
         unsafe {
@@ -1317,8 +1317,8 @@ impl SettingsController {
         }
         if let Some(ref p) = *self.ivars().pop_click_strategy.borrow() {
             cfg.click_strategy = match p.indexOfSelectedItem() {
-                1 => ClickStrategy::TempMove,
-                _ => ClickStrategy::ExpandClick,
+                1 => ClickStrategy::ExpandClick,
+                _ => ClickStrategy::TempMove,
             };
         }
         if let Some(ref s) = *self.ivars().slider_opacity.borrow() {
