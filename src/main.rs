@@ -4,6 +4,7 @@ mod cgs;
 mod click;
 mod config;
 mod ice_bar;
+mod macos27;
 mod menu_bar;
 mod settings;
 
@@ -19,13 +20,57 @@ fn run_probe(do_capture: bool) {
 
     println!("=== IceRust macOS Probe ===");
     println!(
-        "Main display: ({:.0}, {:.0}) {:.0}x{:.0} | active_space={}",
-        display.origin.x, display.origin.y, display.size.width, display.size.height, space
+        "macOS major : {} (backend={})",
+        macos27::macos_major_version(),
+        if macos27::is_macos_27_or_later() {
+            "macos27-ax-assessment"
+        } else {
+            "legacy-cgs-windows"
+        }
+    );
+    println!(
+        "Main display: ({:.0}, {:.0}) {:.0}x{:.0} | active_space={} | fullscreen={}",
+        display.origin.x,
+        display.origin.y,
+        display.size.width,
+        display.size.height,
+        space,
+        cgs::is_active_space_fullscreen()
     );
     println!(
         "Permissions : screen_recording={} | accessibility={}",
         screen_perm, ax_perm
     );
+
+    if macos27::is_macos_27_or_later() {
+        let mut cache = macos27::StatusBarCache::new();
+        let items = cache.scan_items(false);
+        println!(
+            "Menu bar items (AXExtrasMenuBar): {} | MenuBarAgent pid={}",
+            items.len(),
+            macos27::menu_bar_agent_pid()
+        );
+        println!(
+            "{:<32} {:<7} {:<24} {}",
+            "BUNDLE_ID", "PID", "FRAME (x,y,w,h)", "DISPLAY_NAME"
+        );
+        for item in &items {
+            let f = item.frame;
+            println!(
+                "{:<32} {:<7} {:<24} {}",
+                truncate(item.bundle_id.as_deref().unwrap_or("<nil>"), 31),
+                item.owner_pid,
+                format!("{:.0},{:.0},{:.0}x{:.0}", f.origin.x, f.origin.y, f.size.width, f.size.height),
+                item.display_name,
+            );
+        }
+        if do_capture {
+            println!("\n=== On-Demand Bar Strip Capture Test ===");
+            let n = cache.capture_and_cache_from_bar(&items, 2.0, 33.0, false, None);
+            println!("Updated {n}/{} icons in icons27.bin", items.len());
+        }
+        return;
+    }
 
     let items = menu_bar::list_menu_bar_items(false, true);
     println!("Menu bar items (active space): {}", items.len());

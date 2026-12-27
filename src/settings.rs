@@ -22,6 +22,7 @@ use objc2_quartz_core::kCACornerCurveContinuous;
 use crate::capture::{self, CapturedItem};
 use crate::cgs;
 use crate::config::{self, BarLocation, ClickStrategy, Config};
+use crate::macos27;
 use crate::menu_bar::{self, MenuBarItem};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +36,7 @@ pub struct LayoutSnapshot {
     pub hidden: Vec<CapturedItem>,
     pub screen_perm: bool,
     pub ax_perm: bool,
+    pub is_macos27: bool,
 }
 
 pub struct SettingsCallbacks {
@@ -105,10 +107,15 @@ define_class!(
                 .cloned();
             if let Some(tile) = hit {
                 if !tile.item.is_movable() {
-                    self.set_status(&format!(
-                        "「{}」为 macOS 系统固定项，不可移动",
-                        tile.item.display_name
-                    ));
+                    let msg = if tile.item.ax_no_bundle_id {
+                        format!(
+                            "「{}」无 Bundle ID，隐藏期间会被 macOS 27 自动收起",
+                            tile.item.display_name
+                        )
+                    } else {
+                        format!("「{}」为 macOS 系统固定项，不可移动", tile.item.display_name)
+                    };
+                    self.set_status(&msg);
                     return;
                 }
                 *self.ivars().drag.borrow_mut() = Some(DragState {
@@ -186,10 +193,15 @@ define_class!(
                 .cloned();
             if let Some(tile) = hit {
                 if !tile.item.is_movable() {
-                    self.set_status(&format!(
-                        "「{}」为 macOS 系统固定项，不可移动",
-                        tile.item.display_name
-                    ));
+                    let msg = if tile.item.ax_no_bundle_id {
+                        format!(
+                            "「{}」无 Bundle ID，隐藏期间会被 macOS 27 自动收起",
+                            tile.item.display_name
+                        )
+                    } else {
+                        format!("「{}」为 macOS 系统固定项，不可移动", tile.item.display_name)
+                    };
+                    self.set_status(&msg);
                     return;
                 }
                 self.show_quick_move_menu(&tile, event);
@@ -318,7 +330,12 @@ impl LayoutBoardView {
             add("向左移一位", encode(tile.section, tile.index - 1));
         }
         if tile.index + 1 < same_section_len {
-            add("向右移一位", encode(tile.section, tile.index + 2));
+            let next_idx = if macos27::is_macos_27_or_later() {
+                tile.index + 1
+            } else {
+                tile.index + 2
+            };
+            add("向右移一位", encode(tile.section, next_idx));
         }
 
         NSMenu::popUpContextMenu_withEvent_forView(&menu, event, self);
@@ -445,9 +462,14 @@ impl LayoutBoardView {
         let mut y = 14.0;
 
         // Tip line
+        let tip_text = if snapshot.is_macos27 {
+            "拖动应用图标即可切换常显 / 隐藏（单击也可切换；macOS 27 由系统排布栏内顺序，隐藏区顺序用于 Ice Bar）"
+        } else {
+            "拖动下方图标即可在常显区与隐藏区之间排布（单击图标可快速移动，也支持在菜单栏按 ⌘ 拖动）"
+        };
         let tip = make_label(
             mtm,
-            "拖动下方图标即可在常显区与隐藏区之间排布（单击图标可快速移动，也支持在菜单栏按 ⌘ 拖动）",
+            tip_text,
             12.0,
             false,
             NSColor::secondaryLabelColor(),
@@ -510,6 +532,8 @@ impl LayoutBoardView {
             "当前为全屏空间（系统已收起菜单栏）：切回普通桌面点一次「刷新图标列表」即可永久缓存图标".to_string()
         } else if !snapshot.ax_perm {
             "提示：拖动排布需要开启「辅助功能」权限（可在下方或「外观与行为」标签页一键跳转）".to_string()
+        } else if snapshot.is_macos27 {
+            "就绪（macOS 27 按应用分组模式）：已连接 MenuBarClientCore，拖动或单击即可立即切换显隐".to_string()
         } else {
             "就绪：录屏与辅助功能权限已开启，可直接拖动排布或单击微调".to_string()
         };
@@ -552,7 +576,12 @@ impl LayoutBoardView {
         let mut layout_coords: Vec<(f64, f64, f64, CapturedItem)> = Vec::with_capacity(items.len());
 
         for cap in items {
-            let tile_w = (cap.point_size.width + 12.0).clamp(32.0, 180.0);
+            let tile_w = if cap.image.is_none() && macos27::is_macos_27_or_later() {
+                let char_cnt = cap.item.display_name.chars().count().min(12) as f64;
+                (char_cnt * 10.5 + 18.0).clamp(42.0, 140.0)
+            } else {
+                (cap.point_size.width + 12.0).clamp(32.0, 180.0)
+            };
             if cursor_x > 0.0 && cursor_x + tile_w > usable_w {
                 cursor_x = 0.0;
                 cursor_y += row_h + row_gap;
@@ -617,7 +646,9 @@ impl LayoutBoardView {
                     layer.setCornerCurve(kCACornerCurveContinuous);
                 }
             }
-            let tip_str = if cap.item.is_movable() {
+            let tip_str = if cap.item.ax_no_bundle_id {
+                format!("{}（无 Bundle ID，隐藏期间会被 macOS 27 自动收起）", cap.item.display_name)
+            } else if cap.item.is_movable() {
                 format!("{}（拖动排布 / 单击移动）", cap.item.display_name)
             } else {
                 format!("{}（系统固定项）", cap.item.display_name)
@@ -1130,11 +1161,18 @@ impl SettingsController {
         y -= 28.0;
 
         let c4 = make_chk(
-            "展开菜单栏调整布局时显示 ‹ 分隔符图标",
+            if macos27::is_macos_27_or_later() {
+                "展开菜单栏调整布局时显示 ‹ 分隔符图标（仅 macOS 15–26）"
+            } else {
+                "展开菜单栏调整布局时显示 ‹ 分隔符图标"
+            },
             cfg.show_divider_when_expanded,
             sel!(onSettingsControlChanged:),
             y,
         );
+        if macos27::is_macos_27_or_later() {
+            c4.setEnabled(false);
+        }
         *self.ivars().chk_show_divider.borrow_mut() = Some(c4);
         y -= 28.0;
 
@@ -1190,7 +1228,7 @@ impl SettingsController {
 
         let pop_clk = NSPopUpButton::initWithFrame_pullsDown(
             NSPopUpButton::alloc(mtm),
-            NSRect::new(NSPoint::new(left + 135.0, y), NSSize::new(240.0, 26.0)),
+            NSRect::new(NSPoint::new(left + 135.0, y), NSSize::new(260.0, 26.0)),
             false,
         );
         pop_clk.addItemWithTitle(&NSString::from_str("单图标临时移入（不展开菜单栏，推荐）"));
@@ -1200,6 +1238,9 @@ impl SettingsController {
             ClickStrategy::ExpandClick => 1,
         };
         pop_clk.selectItemAtIndex(clk_idx);
+        if macos27::is_macos_27_or_later() {
+            pop_clk.setEnabled(false);
+        }
         unsafe {
             pop_clk.setTarget(Some(self));
             pop_clk.setAction(Some(sel!(onSettingsControlChanged:)));
@@ -1421,6 +1462,7 @@ pub fn capture_layout_snapshot(
         hidden,
         screen_perm,
         ax_perm,
+        is_macos27: false,
     }
 }
 

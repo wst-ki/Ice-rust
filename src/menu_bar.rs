@@ -15,6 +15,10 @@ pub struct MenuBarItem {
     pub bundle_id: Option<String>,
     pub display_name: String,
     pub is_on_screen: bool,
+    /// Per-process `AXExtrasMenuBar` child index on macOS 27+ (where `window_id` is synthetic).
+    pub ax_item_index: Option<usize>,
+    /// True on macOS 27+ for processes without a bundle ID (concealed whenever any assertion is live).
+    pub ax_no_bundle_id: bool,
 }
 
 impl MenuBarItem {
@@ -30,6 +34,9 @@ impl MenuBarItem {
     }
 
     pub fn is_movable(&self) -> bool {
+        if self.ax_no_bundle_id {
+            return false;
+        }
         if let (Some(bid), Some(title)) = (self.bundle_id.as_deref(), self.title.as_deref()) {
             if bid == "com.apple.controlcenter"
                 && (title == "Clock" || title == "BentoBox" || title.starts_with("BentoBox-"))
@@ -75,6 +82,8 @@ impl MenuBarItem {
             bundle_id,
             display_name,
             is_on_screen: raw.is_on_screen,
+            ax_item_index: None,
+            ax_no_bundle_id: false,
         })
     }
 }

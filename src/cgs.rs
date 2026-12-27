@@ -140,6 +140,10 @@ pub fn is_active_space_fullscreen() -> bool {
     unsafe { CGSSpaceGetType(cid, sid) == 4 }
 }
 
+pub fn main_menu_window_level() -> i32 {
+    CGWindowLevelForKey(CGWindowLevelKey::MainMenuWindowLevelKey)
+}
+
 pub fn status_window_level() -> i32 {
     CGWindowLevelForKey(CGWindowLevelKey::StatusWindowLevelKey)
 }

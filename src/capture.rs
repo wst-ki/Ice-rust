@@ -494,6 +494,11 @@ pub fn adapt_dark_icons_for_dark_pill(captured: &mut [CapturedItem]) {
             continue;
         };
 
+        let total_px = buf.width.saturating_mul(buf.height);
+        let mut opaque_px = 0usize;
+        let mut min_luma = 1.0_f64;
+        let mut max_luma = 0.0_f64;
+
         let mut neutral_luma_sum = 0.0_f64;
         let mut neutral_weight_sum = 0.0_f64;
         let mut bright_neutral_weight = 0.0_f64;
@@ -501,6 +506,16 @@ pub fn adapt_dark_icons_for_dark_pill(captured: &mut [CapturedItem]) {
 
         for px in buf.pixels.chunks_exact(4) {
             let a = px[3];
+            if a >= 24 {
+                opaque_px += 1;
+                let af = a as f64;
+                let r = ((px[0] as f64) * 255.0 / af).min(255.0);
+                let g = ((px[1] as f64) * 255.0 / af).min(255.0);
+                let bl = ((px[2] as f64) * 255.0 / af).min(255.0);
+                let luma = (0.299 * r + 0.587 * g + 0.114 * bl) / 255.0;
+                min_luma = min_luma.min(luma);
+                max_luma = max_luma.max(luma);
+            }
             if a < 36 {
                 continue;
             }
@@ -520,6 +535,11 @@ pub fn adapt_dark_icons_for_dark_pill(captured: &mut [CapturedItem]) {
                     dark_neutral_weight += w;
                 }
             }
+        }
+
+        // Never invert a flat solid monochrome block (e.g. a corrupted black capture).
+        if total_px > 0 && opaque_px * 10 > total_px * 9 && (max_luma - min_luma) < 0.05 {
+            continue;
         }
 
         if neutral_weight_sum < 1.0 {

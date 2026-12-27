@@ -160,6 +160,62 @@ pub fn click_item_at_current_frame(item: &MenuBarItem, button: ClickButton) -> R
     Ok(())
 }
 
+/// Posts a synthetic left or right click at an explicit screen-space point (used on macOS 27+
+/// where status items are positioned via `AXExtrasMenuBar` rather than individual CGWindowIDs).
+pub fn click_at_point(
+    click_pt: CGPoint,
+    target_pid: Option<i32>,
+    button: ClickButton,
+) -> Result<(), String> {
+    let saved_cursor = current_mouse_location_cg();
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+        .ok_or_else(|| "failed to create CGEventSource".to_string())?;
+    permit_all_local_events();
+
+    let (down_ty, up_ty, cg_btn) = match button {
+        ClickButton::Left => (
+            CGEventType::LeftMouseDown,
+            CGEventType::LeftMouseUp,
+            CGMouseButton::Left,
+        ),
+        ClickButton::Right => (
+            CGEventType::RightMouseDown,
+            CGEventType::RightMouseUp,
+            CGMouseButton::Right,
+        ),
+    };
+
+    let down = CGEvent::new_mouse_event(Some(&source), down_ty, click_pt, cg_btn)
+        .ok_or_else(|| "failed to create mouseDown CGEvent".to_string())?;
+    let up = CGEvent::new_mouse_event(Some(&source), up_ty, click_pt, cg_btn)
+        .ok_or_else(|| "failed to create mouseUp CGEvent".to_string())?;
+    CGEvent::set_integer_value_field(Some(&down), CGEventField::MouseEventClickState, 1);
+    CGEvent::set_integer_value_field(Some(&up), CGEventField::MouseEventClickState, 1);
+    if let Some(pid) = target_pid {
+        CGEvent::set_integer_value_field(
+            Some(&down),
+            CGEventField::EventTargetUnixProcessID,
+            pid as i64,
+        );
+        CGEvent::set_integer_value_field(
+            Some(&up),
+            CGEventField::EventTargetUnixProcessID,
+            pid as i64,
+        );
+    }
+
+    cgs::hide_cursor();
+    CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&down));
+    thread::sleep(Duration::from_millis(18));
+    CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&up));
+    thread::sleep(Duration::from_millis(12));
+    if let Some(prev) = saved_cursor {
+        cgs::warp_mouse(prev);
+    }
+    cgs::show_cursor();
+    Ok(())
+}
+
 /// Moves `item` to the left edge (`right_of == false`) or right edge (`right_of == true`)
 /// of `target_wid` via synthetic Command-drag events, verifying frame movement with retries.
 pub fn move_item_relative(

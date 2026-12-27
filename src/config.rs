@@ -12,6 +12,28 @@ pub struct Config {
     pub click_strategy: ClickStrategy,
     pub temp_show_rehide_secs: f64,
     pub appearance: BarAppearance,
+    pub macos27: MacOS27Config,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MacOS27Config {
+    /// Application bundle identifiers hidden when concealing is active (also drives Ice Bar order).
+    pub hidden_bundles: Vec<String>,
+    /// Application bundle identifiers explicitly kept visible in the menu bar.
+    pub visible_bundles: Vec<String>,
+    /// System item indices allowed while concealing (macOS 27.3 supports 0..=8; 2=Clock, 8=Control Center).
+    pub allowed_system_items: Vec<i64>,
+}
+
+impl Default for MacOS27Config {
+    fn default() -> Self {
+        Self {
+            hidden_bundles: Vec::new(),
+            visible_bundles: Vec::new(),
+            allowed_system_items: (0..=8).collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +102,7 @@ impl Default for Config {
             click_strategy: ClickStrategy::TempMove,
             temp_show_rehide_secs: 8.0,
             appearance: BarAppearance::default(),
+            macos27: MacOS27Config::default(),
         }
     }
 }

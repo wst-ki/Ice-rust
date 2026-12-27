@@ -22,6 +22,7 @@ use crate::cgs;
 use crate::click::{self, ClickButton, PopupTracker};
 use crate::config::{ClickStrategy, Config};
 use crate::ice_bar::IceBarPanel;
+use crate::macos27;
 use crate::menu_bar::{self, HorizontalSpan, MenuBarItem};
 use crate::settings::{self, LayoutSection, LayoutSnapshot, SettingsCallbacks, SettingsController};
 
@@ -48,18 +49,28 @@ fn adaptive_hidden_length(mtm: MainThreadMarker) -> f64 {
 
 pub struct AppController {
     mtm: MainThreadMarker,
+    is_macos27: bool,
     config: RefCell<Config>,
     main_item: Retained<NSStatusItem>,
-    hidden_item: Retained<NSStatusItem>,
+    /// Legacy macOS 15–26 off-screen divider (not allocated on macOS 27+).
+    hidden_item: Option<Retained<NSStatusItem>>,
     ice_bar: RefCell<IceBarPanel>,
     /// Created on demand when Settings / Menu Bar Layout is opened; dropped immediately on close.
     settings_window: RefCell<Option<Retained<SettingsController>>>,
-    /// True when `hidden_item` is expanded to hide items to its left.
+    /// True when hiding is active (divider expanded on <27; assessment assertion held on 27+).
     hiding_active: Cell<bool>,
-    /// True while user manually expanded the menu bar to Cmd-drag icons.
+    /// True while user manually expanded the menu bar.
     layout_edit_mode: Cell<bool>,
-    /// Currently temporarily shown hidden item awaiting popup dismissal to return to its slot.
+    /// Legacy macOS 15–26 temporarily shown hidden item awaiting popup dismissal.
     temp_shown: RefCell<Option<TempShownState>>,
+    /// macOS 27+ assessment-mode assertion controller (`MenuBarClientCore`).
+    macos27_assertion: Rc<RefCell<macos27::AssessmentAssertion>>,
+    /// macOS 27+ desktop-space AX cache and lightweight `icons27.bin` CPU snapshot.
+    macos27_cache: RefCell<macos27::StatusBarCache>,
+    /// macOS 27+ temporarily revealed bundle ID (or `"__ALL__"` for no-bundle-ID items).
+    macos27_temp_reveal: RefCell<Option<String>>,
+    /// Last observed `MenuBarAgent` PID on macOS 27+ to detect agent restarts.
+    macos27_last_agent_pid: Cell<i32>,
     /// One-shot timer deferring synthetic click by ~25ms after mouseUp/panel close.
     pending_click_timer: RefCell<Option<Retained<NSTimer>>>,
     /// Temporary timer waiting for a clicked hidden item's popup menu to dismiss before rehiding.
@@ -68,14 +79,16 @@ pub struct AppController {
 
 impl AppController {
     pub fn new(mtm: MainThreadMarker, config: Config) -> Rc<Self> {
-        // Seed preferred positions on first launch so IceRustHidden starts directly left of IceRustMain.
+        let is_macos27 = macos27::is_macos_27_or_later();
         let defaults = NSUserDefaults::standardUserDefaults();
-        let main_pos_key = NSString::from_str(&format!("NSStatusItem Preferred Position {MAIN_AUTOSAVE}"));
-        let hidden_pos_key = NSString::from_str(&format!("NSStatusItem Preferred Position {HIDDEN_AUTOSAVE}"));
+        let main_pos_key =
+            NSString::from_str(&format!("NSStatusItem Preferred Position {MAIN_AUTOSAVE}"));
+        let hidden_pos_key =
+            NSString::from_str(&format!("NSStatusItem Preferred Position {HIDDEN_AUTOSAVE}"));
         if defaults.objectForKey(&main_pos_key).is_none() {
             defaults.setDouble_forKey(0.0, &main_pos_key);
         }
-        if defaults.objectForKey(&hidden_pos_key).is_none() {
+        if !is_macos27 && defaults.objectForKey(&hidden_pos_key).is_none() {
             defaults.setDouble_forKey(1.0, &hidden_pos_key);
         }
 
@@ -83,12 +96,23 @@ impl AppController {
         let main_item = bar.statusItemWithLength(NSVariableStatusItemLength);
         main_item.setAutosaveName(Some(&NSString::from_str(MAIN_AUTOSAVE)));
 
-        let hidden_item = bar.statusItemWithLength(NSVariableStatusItemLength);
-        hidden_item.setAutosaveName(Some(&NSString::from_str(HIDDEN_AUTOSAVE)));
+        let hidden_item = if is_macos27 {
+            None
+        } else {
+            let hi = bar.statusItemWithLength(NSVariableStatusItemLength);
+            hi.setAutosaveName(Some(&NSString::from_str(HIDDEN_AUTOSAVE)));
+            Some(hi)
+        };
 
         let start_hidden = config.start_hidden;
+        let agent_pid = if is_macos27 {
+            macos27::menu_bar_agent_pid()
+        } else {
+            0
+        };
         let controller = Rc::new(Self {
             mtm,
+            is_macos27,
             config: RefCell::new(config),
             main_item,
             hidden_item,
@@ -97,13 +121,390 @@ impl AppController {
             hiding_active: Cell::new(start_hidden),
             layout_edit_mode: Cell::new(false),
             temp_shown: RefCell::new(None),
+            macos27_assertion: Rc::new(RefCell::new(macos27::AssessmentAssertion::new())),
+            macos27_cache: RefCell::new(macos27::StatusBarCache::new()),
+            macos27_temp_reveal: RefCell::new(None),
+            macos27_last_agent_pid: Cell::new(agent_pid),
             pending_click_timer: RefCell::new(None),
             rehide_timer: RefCell::new(None),
         });
 
         controller.configure_main_button();
-        controller.apply_hidden_divider_state();
+        if is_macos27 {
+            cgs::log_line(&format!(
+                "macos27 backend active (major={}, MenuBarAgent pid={})",
+                macos27::macos_major_version(),
+                agent_pid
+            ));
+        } else {
+            controller.apply_hidden_divider_state();
+        }
         controller
+    }
+
+    fn self_bundle_id(&self) -> String {
+        NSBundle::mainBundle()
+            .bundleIdentifier()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "dev.wstki.IceRust".to_string())
+    }
+
+    fn menu_bar_height_pt(&self) -> f64 {
+        let screen = NSScreen::mainScreen(self.mtm);
+        if let Some(s) = screen {
+            let sf = s.frame();
+            let vf = s.visibleFrame();
+            let diff = sf.origin.y + sf.size.height - (vf.origin.y + vf.size.height);
+            if diff >= 22.0 {
+                return diff.clamp(24.0, 48.0);
+            }
+        }
+        NSStatusBar::systemStatusBar().thickness().clamp(24.0, 40.0)
+    }
+
+    fn sync_macos27_agent_pid(&self) {
+        if !self.is_macos27 {
+            return;
+        }
+        let pid = macos27::menu_bar_agent_pid();
+        let prev = self.macos27_last_agent_pid.get();
+        if pid > 0 && prev > 0 && pid != prev {
+            cgs::log_line(&format!(
+                "macos27: MenuBarAgent restarted ({prev} -> {pid}); resetting assertion"
+            ));
+            self.macos27_assertion.borrow_mut().reset_after_agent_restart();
+        }
+        if pid > 0 {
+            self.macos27_last_agent_pid.set(pid);
+        }
+    }
+
+    fn apply_macos27_state(&self, extra_reveal: Option<&str>) {
+        if !self.is_macos27 {
+            return;
+        }
+        self.sync_macos27_agent_pid();
+        let hiding = self.hiding_active.get() && !self.layout_edit_mode.get();
+        let cfg = self.config.borrow().clone();
+        if !hiding || extra_reveal == Some("__ALL__") || cfg.macos27.hidden_bundles.is_empty() {
+            self.macos27_assertion.borrow_mut().clear();
+            return;
+        }
+
+        let assertion_active = self.macos27_assertion.borrow().is_active();
+        let all_items = {
+            let mut cache = self.macos27_cache.borrow_mut();
+            let scanned = cache.scan_items(assertion_active);
+            cache.with_running_hidden_placeholders(scanned, &cfg.macos27)
+        };
+        let self_bid = self.self_bundle_id();
+        let part =
+            macos27::partition_items_macos27(&all_items, &cfg.macos27, &self_bid, extra_reveal);
+        match self
+            .macos27_assertion
+            .borrow_mut()
+            .apply(&cfg.macos27.allowed_system_items, &part.allowed_bundles)
+        {
+            Ok(queued_old) => {
+                if queued_old {
+                    let weak_asr = Rc::downgrade(&self.macos27_assertion);
+                    let blk = RcBlock::new(move |_t: std::ptr::NonNull<NSTimer>| {
+                        if let Some(asr) = weak_asr.upgrade() {
+                            if let Ok(mut guard) = asr.try_borrow_mut() {
+                                guard.retire_pending();
+                            }
+                        }
+                    });
+                    let _t = unsafe {
+                        NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.12, false, &blk)
+                    };
+                }
+            }
+            Err(e) => cgs::log_line(&format!("macos27: apply assertion failed: {e}")),
+        }
+    }
+
+    fn macos27_bar_is_shown(&self, bar_h: f64, _visible_items: &[MenuBarItem]) -> bool {
+        macos27::is_menu_bar_visually_rendered(bar_h)
+    }
+
+    /// Captures macOS 27 items (visible and/or hidden) in small isolated batches of 2 bundles so
+    /// the `1470pt` notched menu bar never overflows behind `«`. Prefers `MenuBarAgent`'s native
+    /// alpha layer-24/25 window; falls back to a one-time `bare_strip` diff for exact wallpaper removal.
+    /// Guards against Space transitions and runs one single-bundle retry pass for missed apps.
+    fn capture_macos27_items_in_batches(
+        &self,
+        targets: &[MenuBarItem],
+        only_missing: bool,
+    ) -> usize {
+        if !self.is_macos27 || !cgs::has_screen_capture_permission() || targets.is_empty() {
+            return 0;
+        }
+        let start_space = cgs::active_space_id();
+        let space_aborted = || cgs::active_space_id() != start_space;
+
+        let need_items: Vec<MenuBarItem> = {
+            let cache = self.macos27_cache.borrow();
+            targets
+                .iter()
+                .filter(|item| !only_missing || !cache.has_cached_icon(item))
+                .cloned()
+                .collect()
+        };
+        if need_items.is_empty() {
+            return 0;
+        }
+
+        let bar_h = self.menu_bar_height_pt();
+        let cfg = self.config.borrow().clone();
+        let self_bid = self.self_bundle_id();
+        let was_active = self.macos27_assertion.borrow().is_active();
+        let prev_reveal = self.macos27_temp_reveal.borrow().clone();
+        let all_items = self.macos27_cache.borrow_mut().scan_items(was_active);
+        let vis_items = macos27::partition_items_macos27(
+            &all_items,
+            &cfg.macos27,
+            &self_bid,
+            prev_reveal.as_deref(),
+        )
+        .visible;
+
+        if !self.macos27_bar_is_shown(bar_h, &vis_items) {
+            return 0;
+        }
+
+        let scale = NSScreen::mainScreen(self.mtm)
+            .map(|s| s.backingScaleFactor())
+            .unwrap_or(2.0);
+
+        let mut bundled_order: Vec<String> = Vec::new();
+        let mut no_bid_items: Vec<MenuBarItem> = Vec::new();
+        for item in &need_items {
+            if let Some(ref bid) = item.bundle_id {
+                if !bundled_order.iter().any(|b| b == bid) {
+                    bundled_order.push(bid.clone());
+                }
+            } else {
+                no_bid_items.push(item.clone());
+            }
+        }
+
+        if space_aborted() {
+            return 0;
+        }
+
+        // Keep only Clock (2) + Control Center (8) anchored at x >= 1275 during capture so
+        // AirPods/Sound/WiFi/Battery/Focus stay hidden and x = 0..1274 is 100% bare.
+        const CAPTURE_SYSTEM_ITEMS: &[i64] = &[2, 8];
+
+        // Probe native-alpha layer-24/25 capture once; only grab a blank bare strip if unavailable.
+        let use_native_alpha = macos27::can_capture_native_alpha_bar(bar_h);
+        let bare = if use_native_alpha {
+            None
+        } else if space_aborted() {
+            None
+        } else if let Err(e) = self
+            .macos27_assertion
+            .borrow_mut()
+            .apply_immediate(CAPTURE_SYSTEM_ITEMS, &[])
+        {
+            cgs::log_line(&format!("macos27: bare-bar assertion failed: {e}"));
+            None
+        } else {
+            thread::sleep(Duration::from_millis(320));
+            if space_aborted() {
+                None
+            } else {
+                macos27::capture_bare_bar_rgba(bar_h)
+            }
+        };
+
+        let mut updated_bundles: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut total_updated = 0usize;
+        let mut aborted = space_aborted();
+        if !aborted {
+            for chunk in bundled_order.chunks(2) {
+                if space_aborted() {
+                    cgs::log_line("macos27: space changed mid-capture; aborting remaining batches");
+                    aborted = true;
+                    break;
+                }
+                let batch_items: Vec<MenuBarItem> = need_items
+                    .iter()
+                    .filter(|i| i.bundle_id.as_deref().is_some_and(|b| chunk.iter().any(|c| c == b)))
+                    .cloned()
+                    .collect();
+                if batch_items.is_empty() {
+                    continue;
+                }
+                let mut batch_allowed = Vec::with_capacity(1 + chunk.len());
+                batch_allowed.push(self_bid.clone());
+                batch_allowed.extend(chunk.iter().cloned());
+
+                if let Err(e) = self
+                    .macos27_assertion
+                    .borrow_mut()
+                    .apply_immediate(CAPTURE_SYSTEM_ITEMS, &batch_allowed)
+                {
+                    cgs::log_line(&format!("macos27: batch assertion failed: {e}"));
+                    continue;
+                }
+
+                let settled = macos27::wait_for_live_frames_settled(&batch_items, 200, 480);
+                if space_aborted() {
+                    aborted = true;
+                    break;
+                }
+                let settled_items: Vec<MenuBarItem> =
+                    settled.into_iter().map(|(item, _)| item).collect();
+                if !settled_items.is_empty() {
+                    let keys = self
+                        .macos27_cache
+                        .borrow_mut()
+                        .capture_and_cache_from_bar_tracking(
+                            &settled_items,
+                            scale,
+                            bar_h,
+                            only_missing,
+                            bare.as_ref(),
+                        );
+                    for k in &keys {
+                        if let Some((bid, _)) = k.split_once('#') {
+                            updated_bundles.insert(bid.to_string());
+                        }
+                    }
+                    total_updated += keys.len();
+                }
+            }
+        }
+
+        // Single-bundle retry pass for any requested bundle that was skipped/missed during chunking.
+        if !aborted && !space_aborted() {
+            let missed_bundles: Vec<String> = bundled_order
+                .iter()
+                .filter(|b| !updated_bundles.contains(*b))
+                .cloned()
+                .collect();
+            for bid in missed_bundles {
+                if space_aborted() {
+                    aborted = true;
+                    break;
+                }
+                let batch_items: Vec<MenuBarItem> = need_items
+                    .iter()
+                    .filter(|i| i.bundle_id.as_deref() == Some(bid.as_str()))
+                    .cloned()
+                    .collect();
+                if batch_items.is_empty() {
+                    continue;
+                }
+                let batch_allowed = vec![self_bid.clone(), bid.clone()];
+                if let Err(e) = self
+                    .macos27_assertion
+                    .borrow_mut()
+                    .apply_immediate(CAPTURE_SYSTEM_ITEMS, &batch_allowed)
+                {
+                    cgs::log_line(&format!("macos27: retry assertion failed for {bid}: {e}"));
+                    continue;
+                }
+                let settled = macos27::wait_for_live_frames_settled(&batch_items, 200, 480);
+                if space_aborted() {
+                    aborted = true;
+                    break;
+                }
+                let settled_items: Vec<MenuBarItem> =
+                    settled.into_iter().map(|(item, _)| item).collect();
+                if !settled_items.is_empty() {
+                    let keys = self
+                        .macos27_cache
+                        .borrow_mut()
+                        .capture_and_cache_from_bar_tracking(
+                            &settled_items,
+                            scale,
+                            bar_h,
+                            only_missing,
+                            bare.as_ref(),
+                        );
+                    total_updated += keys.len();
+                }
+            }
+        }
+
+        if !aborted && !space_aborted() && !no_bid_items.is_empty() {
+            self.macos27_assertion.borrow_mut().clear();
+            let settled = macos27::wait_for_live_frames_settled(&no_bid_items, 220, 500);
+            if !space_aborted() {
+                let settled_items: Vec<MenuBarItem> =
+                    settled.into_iter().map(|(item, _)| item).collect();
+                if !settled_items.is_empty() {
+                    total_updated += self
+                        .macos27_cache
+                        .borrow_mut()
+                        .capture_and_cache_from_bar(
+                            &settled_items,
+                            scale,
+                            bar_h,
+                            only_missing,
+                            bare.as_ref(),
+                        );
+                }
+            }
+        }
+        drop(bare);
+
+        if was_active {
+            self.apply_macos27_state(prev_reveal.as_deref());
+        } else {
+            self.macos27_assertion.borrow_mut().clear();
+        }
+        total_updated
+    }
+
+    pub fn startup_macos27(&self) {
+        if !self.is_macos27 {
+            return;
+        }
+        // With Screen Recording access, warm up ALL icons (visible + hidden) whenever the menu bar
+        // is visually rendered (works on desktop AND notched fullscreen Spaces with visible black bar).
+        if cgs::has_screen_capture_permission() {
+            let cfg = self.config.borrow().clone();
+            let self_bid = self.self_bundle_id();
+            let all_items = {
+                let mut cache = self.macos27_cache.borrow_mut();
+                let scanned = cache.scan_items(false);
+                cache.with_running_hidden_placeholders(scanned, &cfg.macos27)
+            };
+            let part = macos27::partition_items_macos27(&all_items, &cfg.macos27, &self_bid, None);
+            let mut all_targets = part.visible;
+            all_targets.extend(part.hidden);
+            if self.macos27_cache.borrow().missing_icon_count(&all_targets) > 0 {
+                let _ = self.capture_macos27_items_in_batches(&all_targets, true);
+            }
+        }
+        self.apply_macos27_state(None);
+    }
+
+    pub fn release_macos27_assertion(&self) {
+        if self.is_macos27 {
+            self.macos27_assertion.borrow_mut().clear();
+        }
+    }
+
+    pub fn on_menu_bar_agent_maybe_restarted(&self) {
+        if !self.is_macos27 {
+            return;
+        }
+        let pid = macos27::menu_bar_agent_pid();
+        let prev = self.macos27_last_agent_pid.get();
+        if pid > 0 && pid != prev {
+            cgs::log_line(&format!(
+                "macos27: detected MenuBarAgent launch ({prev} -> {pid}); re-applying state"
+            ));
+            self.macos27_assertion.borrow_mut().reset_after_agent_restart();
+            self.macos27_last_agent_pid.set(pid);
+            let reveal = self.macos27_temp_reveal.borrow().clone();
+            self.apply_macos27_state(reveal.as_deref());
+        }
     }
 
     fn configure_main_button(&self) {
@@ -131,10 +532,12 @@ impl AppController {
                 btn.setAction(Some(sel!(onMainItemClicked:)));
             }
         }
-        if let Some(btn) = self.hidden_item.button(self.mtm) {
-            unsafe {
-                btn.setTarget(Some(target));
-                btn.setAction(Some(sel!(onHiddenItemClicked:)));
+        if let Some(ref hi) = self.hidden_item {
+            if let Some(btn) = hi.button(self.mtm) {
+                unsafe {
+                    btn.setTarget(Some(target));
+                    btn.setAction(Some(sel!(onHiddenItemClicked:)));
+                }
             }
         }
     }
@@ -148,13 +551,18 @@ impl AppController {
     }
 
     fn hidden_window_id(&self) -> Option<u32> {
-        let btn = self.hidden_item.button(self.mtm)?;
+        let btn = self.hidden_item.as_ref()?.button(self.mtm)?;
         let win = btn.window()?;
         let num = win.windowNumber();
         (num > 0 && num <= u32::MAX as isize).then_some(num as u32)
     }
 
     fn main_span(&self) -> Option<HorizontalSpan> {
+        if self.is_macos27 {
+            if let Some(ax_span) = macos27::own_main_item_span() {
+                return Some(ax_span);
+            }
+        }
         let btn = self.main_item.button(self.mtm)?;
         let frame = btn.window()?.frame();
         (frame.size.width > 0.0).then_some(HorizontalSpan {
@@ -164,7 +572,7 @@ impl AppController {
     }
 
     fn hidden_span(&self) -> Option<HorizontalSpan> {
-        let btn = self.hidden_item.button(self.mtm)?;
+        let btn = self.hidden_item.as_ref()?.button(self.mtm)?;
         let frame = btn.window()?.frame();
         (frame.size.width > 0.0).then_some(HorizontalSpan {
             min_x: frame.origin.x,
@@ -173,10 +581,17 @@ impl AppController {
     }
 
     fn apply_hidden_divider_state(&self) {
+        if self.is_macos27 {
+            self.apply_macos27_state(None);
+            return;
+        }
+        let Some(ref hidden_item) = self.hidden_item else {
+            return;
+        };
         let hiding = self.hiding_active.get() && !self.layout_edit_mode.get();
         if hiding {
-            self.hidden_item.setLength(adaptive_hidden_length(self.mtm));
-            if let Some(btn) = self.hidden_item.button(self.mtm) {
+            hidden_item.setLength(adaptive_hidden_length(self.mtm));
+            if let Some(btn) = hidden_item.button(self.mtm) {
                 if let Some(cell) = btn.cell() {
                     cell.setEnabled(false);
                 }
@@ -185,8 +600,8 @@ impl AppController {
                 btn.setTitle(&NSString::from_str(""));
             }
         } else {
-            self.hidden_item.setLength(NSVariableStatusItemLength);
-            if let Some(btn) = self.hidden_item.button(self.mtm) {
+            hidden_item.setLength(NSVariableStatusItemLength);
+            if let Some(btn) = hidden_item.button(self.mtm) {
                 if let Some(cell) = btn.cell() {
                     cell.setEnabled(true);
                 }
@@ -228,6 +643,11 @@ impl AppController {
             let next = !self.hiding_active.get();
             self.hiding_active.set(next);
             self.apply_hidden_divider_state();
+            return;
+        }
+
+        if self.is_macos27 {
+            self.show_ice_bar_macos27(preview_all_if_empty);
             return;
         }
 
@@ -379,9 +799,117 @@ impl AppController {
         );
     }
 
+    fn show_ice_bar_macos27(self: &Rc<Self>, preview_all_if_empty: bool) {
+        let cfg = self.config.borrow().clone();
+        if self.macos27_temp_reveal.borrow().is_some() {
+            self.return_temp_shown_now();
+            thread::sleep(Duration::from_millis(80));
+        }
+
+        self.sync_macos27_agent_pid();
+        let assertion_active = self.macos27_assertion.borrow().is_active();
+        let all_items = {
+            let mut cache = self.macos27_cache.borrow_mut();
+            let scanned = cache.scan_items(assertion_active);
+            cache.with_running_hidden_placeholders(scanned, &cfg.macos27)
+        };
+        let self_bid = self.self_bundle_id();
+        let part = macos27::partition_items_macos27(&all_items, &cfg.macos27, &self_bid, None);
+        let screen_perm = cgs::has_screen_capture_permission();
+        let is_fs = cgs::is_active_space_fullscreen();
+        let main_span = self.main_span();
+        cgs::log_line(&format!(
+            "macos27 bar open: main_span={:?} hidden={} visible={} screen_perm={} ax_perm={} fs={}",
+            main_span,
+            part.hidden.len(),
+            part.visible.len(),
+            screen_perm,
+            cgs::is_accessibility_trusted(),
+            is_fs
+        ));
+
+        let mut target_items = part.hidden;
+        let mut status_msg: Option<&str> = None;
+        let mut on_message_click: Option<crate::ice_bar::ActionCallback> = None;
+
+        if !screen_perm {
+            target_items.clear();
+            status_msg = Some("需要录屏权限才能显示图标 · 点击打开系统设置（勾选后请重启）");
+            let weak_for_perm = Rc::downgrade(self);
+            on_message_click = Some(Rc::new(move || {
+                if let Some(ctrl) = weak_for_perm.upgrade() {
+                    ctrl.close_ice_bar();
+                }
+                cgs::request_screen_capture_permission();
+            }));
+        } else if target_items.is_empty() && preview_all_if_empty {
+            target_items = part.visible.into_iter().take(8).collect();
+        } else if target_items.is_empty() {
+            status_msg = Some("macOS 27 需按应用分组隐藏 · 点击此处打开「菜单栏排布」设置");
+            let weak_for_settings = Rc::downgrade(self);
+            on_message_click = Some(Rc::new(move || {
+                if let Some(ctrl) = weak_for_settings.upgrade() {
+                    ctrl.close_ice_bar();
+                    ctrl.open_settings();
+                }
+            }));
+        }
+
+        let thickness = self.menu_bar_height_pt();
+        let captured = if target_items.is_empty() {
+            Vec::new()
+        } else {
+            let missing_cnt = self.macos27_cache.borrow().missing_icon_count(&target_items);
+            if missing_cnt > 0 && screen_perm {
+                let _ = self.capture_macos27_items_in_batches(&target_items, true);
+            }
+            let mut items_cap = self
+                .macos27_cache
+                .borrow()
+                .build_captured_items(&target_items, thickness);
+            if cfg.appearance.auto_invert_dark_icons {
+                capture::adapt_dark_icons_for_dark_pill(&mut items_cap);
+            }
+            items_cap
+        };
+
+        let weak_self = Rc::downgrade(self);
+        let on_item_click: crate::ice_bar::ItemClickCallback = Rc::new(move |item, button| {
+            if let Some(ctrl) = weak_self.upgrade() {
+                ctrl.handle_ice_bar_item_click(item, button);
+            }
+        });
+
+        let weak_dismiss = Rc::downgrade(self);
+        let on_dismiss: crate::ice_bar::DismissCallback = Rc::new(move || {
+            if let Some(ctrl) = weak_dismiss.upgrade() {
+                ctrl.close_ice_bar();
+            }
+        });
+
+        let anchor_mid_x = main_span.map(HorizontalSpan::mid_x);
+        self.ice_bar.borrow_mut().show(
+            self.mtm,
+            captured,
+            &cfg,
+            anchor_mid_x,
+            status_msg,
+            on_message_click,
+            on_item_click,
+            on_dismiss,
+        );
+    }
+
     pub fn return_temp_shown_now(&self) {
         if let Some(old) = self.rehide_timer.borrow_mut().take() {
             old.invalidate();
+        }
+        if self.is_macos27 {
+            if self.macos27_temp_reveal.borrow_mut().take().is_some() {
+                self.apply_macos27_state(None);
+                cgs::log_line("macos27: temp reveal cleared and concealment restored");
+            }
+            return;
         }
         let Some(state) = self.temp_shown.borrow_mut().take() else {
             return;
@@ -449,6 +977,11 @@ impl AppController {
     }
 
     fn perform_ice_bar_item_click(self: &Rc<Self>, item: MenuBarItem, button: ClickButton) {
+        if self.is_macos27 {
+            let rehide_secs = self.config.borrow().temp_show_rehide_secs.clamp(2.0, 30.0);
+            self.macos27_click_item(item, button, rehide_secs);
+            return;
+        }
         if !cgs::is_accessibility_trusted() {
             cgs::log_line(&format!(
                 "Accessibility permission required to forward clicks to '{}'",
@@ -619,6 +1152,109 @@ impl AppController {
         true
     }
 
+    fn macos27_click_item(
+        self: &Rc<Self>,
+        item: MenuBarItem,
+        button: ClickButton,
+        rehide_secs: f64,
+    ) {
+        if self.macos27_temp_reveal.borrow().is_some() {
+            self.return_temp_shown_now();
+            thread::sleep(Duration::from_millis(80));
+        }
+        let own_pid = std::process::id() as i32;
+        let cfg = self.config.borrow().clone();
+        let is_hidden = item.ax_no_bundle_id
+            || item
+                .bundle_id
+                .as_deref()
+                .is_some_and(|b| cfg.macos27.hidden_bundles.iter().any(|h| h == b));
+        let was_concealing = self.macos27_assertion.borrow().is_active();
+
+        let mut target_item = item;
+        if was_concealing && is_hidden {
+            if let Some(ref bid) = target_item.bundle_id {
+                *self.macos27_temp_reveal.borrow_mut() = Some(bid.clone());
+                self.apply_macos27_state(Some(bid));
+                let settled =
+                    macos27::wait_for_live_frames_settled(&[target_item.clone()], 180, 420);
+                if let Some((fresh, _)) = settled.into_iter().next() {
+                    target_item = fresh;
+                }
+            } else {
+                *self.macos27_temp_reveal.borrow_mut() = Some("__ALL__".to_string());
+                self.macos27_assertion.borrow_mut().clear();
+                let settled =
+                    macos27::wait_for_live_frames_settled(&[target_item.clone()], 180, 420);
+                if let Some((fresh, _)) = settled.into_iter().next() {
+                    target_item = fresh;
+                }
+            }
+        }
+
+        let mut tracker = PopupTracker::capture_baseline(own_pid);
+        let clicked = match button {
+            ClickButton::Left => match macos27::press_ax_item(&target_item) {
+                Ok(()) => {
+                    cgs::log_line(&format!("macos27: AXPress ok for '{}'", target_item.display_name));
+                    true
+                }
+                Err(e) => {
+                    if e.contains("-25204") {
+                        thread::sleep(Duration::from_millis(40));
+                        if tracker.is_popup_open() {
+                            cgs::log_line(&format!(
+                                "macos27: AXPress timed out (-25204) with popup already open for '{}'; skipping duplicate CGEvent",
+                                target_item.display_name
+                            ));
+                            true
+                        } else {
+                            cgs::log_line(&format!(
+                                "macos27: AXPress failed for '{}' ({e}); falling back to CGEvent",
+                                target_item.display_name
+                            ));
+                            self.macos27_synthetic_click(&target_item, button)
+                        }
+                    } else {
+                        cgs::log_line(&format!(
+                            "macos27: AXPress failed for '{}' ({e}); falling back to CGEvent",
+                            target_item.display_name
+                        ));
+                        self.macos27_synthetic_click(&target_item, button)
+                    }
+                }
+            },
+            ClickButton::Right => self.macos27_synthetic_click(&target_item, button),
+        };
+        if !clicked {
+            cgs::log_line(&format!(
+                "macos27: click failed for '{}'",
+                target_item.display_name
+            ));
+        }
+
+        if was_concealing && is_hidden {
+            self.schedule_rehide_after_popup(tracker, rehide_secs, true);
+        }
+    }
+
+    fn macos27_synthetic_click(&self, item: &MenuBarItem, button: ClickButton) -> bool {
+        let Some(frame) = macos27::live_ax_frame_for_item(item) else {
+            return false;
+        };
+        let center = objc2_core_foundation::CGPoint::new(
+            frame.origin.x + frame.size.width / 2.0,
+            frame.origin.y + frame.size.height / 2.0,
+        );
+        match click::click_at_point(center, Some(item.owner_pid), button) {
+            Ok(()) => true,
+            Err(e) => {
+                cgs::log_line(&format!("macos27: synthetic click err={e}"));
+                false
+            }
+        }
+    }
+
     fn expand_and_click_item(self: &Rc<Self>, item: MenuBarItem, button: ClickButton, rehide_secs: f64) {
         let was_hiding = self.hiding_active.get();
         let own_pid = std::process::id() as i32;
@@ -723,6 +1359,55 @@ impl AppController {
     }
 
     pub fn fetch_layout_snapshot(&self) -> LayoutSnapshot {
+        if self.is_macos27 {
+            let screen_perm = cgs::has_screen_capture_permission();
+            let ax_perm = cgs::is_accessibility_trusted();
+            let cfg = self.config.borrow().clone();
+            let self_bid = self.self_bundle_id();
+            let assertion_active = self.macos27_assertion.borrow().is_active();
+            let all_items = {
+                let mut cache = self.macos27_cache.borrow_mut();
+                let scanned = cache.scan_items(assertion_active);
+                cache.with_running_hidden_placeholders(scanned, &cfg.macos27)
+            };
+            let part = macos27::partition_items_macos27(&all_items, &cfg.macos27, &self_bid, None);
+
+            // Capture missing icons (visible + hidden) in small non-overflowing batches.
+            if screen_perm {
+                let mut all_targets = part.visible.clone();
+                all_targets.extend(part.hidden.iter().cloned());
+                if self.macos27_cache.borrow().missing_icon_count(&all_targets) > 0 {
+                    let _ = self.capture_macos27_items_in_batches(&all_targets, true);
+                }
+            }
+
+            let thickness = self.menu_bar_height_pt();
+            let mut visible = self
+                .macos27_cache
+                .borrow()
+                .build_captured_items(&part.visible, thickness);
+            let mut hidden = self
+                .macos27_cache
+                .borrow()
+                .build_captured_items(&part.hidden, thickness);
+            if screen_perm && cfg.appearance.auto_invert_dark_icons {
+                let vis_len = visible.len();
+                let mut combined = Vec::with_capacity(vis_len + hidden.len());
+                combined.append(&mut visible);
+                combined.append(&mut hidden);
+                capture::adapt_dark_icons_for_dark_pill(&mut combined);
+                hidden = combined.split_off(vis_len);
+                visible = combined;
+            }
+            return LayoutSnapshot {
+                visible,
+                hidden,
+                screen_perm,
+                ax_perm,
+                is_macos27: true,
+            };
+        }
+
         let own_pid = std::process::id() as i32;
         let all_items = menu_bar::list_menu_bar_items(false, true);
         let part = menu_bar::partition_items(
@@ -766,6 +1451,30 @@ impl AppController {
         target_section: LayoutSection,
         target_index: usize,
     ) -> Result<String, String> {
+        if self.is_macos27 {
+            let Some(bid) = item.bundle_id.clone() else {
+                return Err("该进程无 Bundle ID，隐藏期间会被 macOS 27 自动收起".to_string());
+            };
+            let mut cfg = self.config.borrow().clone();
+            cfg.macos27.hidden_bundles.retain(|b| b != &bid);
+            cfg.macos27.visible_bundles.retain(|b| b != &bid);
+            let sec_name = match target_section {
+                LayoutSection::Visible => {
+                    cfg.macos27.visible_bundles.push(bid.clone());
+                    "常显区"
+                }
+                LayoutSection::Hidden => {
+                    let pos = target_index.min(cfg.macos27.hidden_bundles.len());
+                    cfg.macos27.hidden_bundles.insert(pos, bid.clone());
+                    "隐藏区"
+                }
+            };
+            cfg.save()?;
+            *self.config.borrow_mut() = cfg;
+            self.apply_macos27_state(None);
+            return Ok(format!("已将「{}」移至{sec_name}", item.display_name));
+        }
+
         if !cgs::is_accessibility_trusted() {
             return Err("请先在「系统设置 → 辅助功能」勾选 IceRust 并重启".to_string());
         }
@@ -895,6 +1604,7 @@ impl AppController {
                         hidden: Vec::new(),
                         screen_perm: false,
                         ax_perm: false,
+                        is_macos27: false,
                     })
             }),
             move_item: Rc::new(move |item, sec, idx| {
@@ -959,12 +1669,25 @@ impl AppController {
             "Show Ice Bar"
         };
         add_item(bar_title, sel!(onMenuToggleBar:), "", false);
+        let expand_title = if self.is_macos27 {
+            "Expand Menu Bar (Show All)"
+        } else {
+            "Expand Menu Bar (⌘-Drag Layout)"
+        };
         add_item(
-            "Expand Menu Bar (⌘-Drag Layout)",
+            expand_title,
             sel!(onMenuToggleLayout:),
             "",
             self.layout_edit_mode.get(),
         );
+        if self.is_macos27 {
+            add_item(
+                "Refresh Hidden Icons",
+                sel!(onMenuRefreshIcons27:),
+                "",
+                false,
+            );
+        }
         add_item("Preview Pill (Sample Icons)", sel!(onMenuPreviewBar:), "", false);
 
         menu.addItem(&NSMenuItem::separatorItem(self.mtm));
@@ -1058,6 +1781,24 @@ define_class!(
                     Some(objc2_app_kit::NSWorkspaceActiveSpaceDidChangeNotification),
                     None,
                 );
+                if ctrl.is_macos27 {
+                    ws_nc.addObserver_selector_name_object(
+                        self,
+                        sel!(onAppLaunched:),
+                        Some(objc2_app_kit::NSWorkspaceDidLaunchApplicationNotification),
+                        None,
+                    );
+                }
+            }
+
+            if ctrl.is_macos27 && !bench_cycle {
+                let ctrl_start = ctrl.clone();
+                let start_blk = RcBlock::new(move |_t: std::ptr::NonNull<NSTimer>| {
+                    ctrl_start.startup_macos27();
+                });
+                let _t = unsafe {
+                    NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.20, false, &start_blk)
+                };
             }
 
             if bench_cycle {
@@ -1132,6 +1873,7 @@ define_class!(
             if let Some(ctrl) = self.ivars().controller.borrow().clone() {
                 ctrl.close_ice_bar();
                 ctrl.return_temp_shown_now();
+                ctrl.release_macos27_assertion();
             }
         }
     }
@@ -1171,6 +1913,48 @@ define_class!(
         fn on_active_space_changed(&self, _note: &NSNotification) {
             if let Some(ctrl) = self.ivars().controller.borrow().clone() {
                 ctrl.close_ice_bar();
+                if ctrl.is_macos27 {
+                    let ctrl_warm = ctrl.clone();
+                    let blk = RcBlock::new(move |_t: std::ptr::NonNull<NSTimer>| {
+                        let cfg = ctrl_warm.config.borrow().clone();
+                        if cgs::has_screen_capture_permission() {
+                            let self_bid = ctrl_warm.self_bundle_id();
+                            let assertion_active =
+                                ctrl_warm.macos27_assertion.borrow().is_active();
+                            let all = {
+                                let mut cache = ctrl_warm.macos27_cache.borrow_mut();
+                                let scanned = cache.scan_items(assertion_active);
+                                cache.with_running_hidden_placeholders(scanned, &cfg.macos27)
+                            };
+                            let part = macos27::partition_items_macos27(
+                                &all,
+                                &cfg.macos27,
+                                &self_bid,
+                                None,
+                            );
+                            let mut all_targets = part.visible;
+                            all_targets.extend(part.hidden);
+                            if ctrl_warm
+                                .macos27_cache
+                                .borrow()
+                                .missing_icon_count(&all_targets)
+                                > 0
+                            {
+                                let _ = ctrl_warm
+                                    .capture_macos27_items_in_batches(&all_targets, true);
+                            }
+                        }
+                        ctrl_warm.apply_macos27_state(None);
+                        let win_ctrl = ctrl_warm.settings_window.borrow().clone();
+                        if let Some(wc) = win_ctrl {
+                            wc.refresh_layout(None);
+                        }
+                    });
+                    let _t = unsafe {
+                        NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.45, false, &blk)
+                    };
+                    return;
+                }
                 // If we cold-started inside a fullscreen Space with no cached icons yet,
                 // warm up the lightweight disk snapshot once as soon as the user enters a desktop Space.
                 if !cgs::is_active_space_fullscreen()
@@ -1191,6 +1975,54 @@ define_class!(
                         NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.45, false, &blk)
                     };
                 }
+            }
+        }
+
+        #[unsafe(method(onAppLaunched:))]
+        fn on_app_launched(&self, _note: &NSNotification) {
+            if let Some(ctrl) = self.ivars().controller.borrow().clone() {
+                ctrl.on_menu_bar_agent_maybe_restarted();
+                // Allow any newly launched non-hidden app to appear while concealment is active.
+                if ctrl.is_macos27
+                    && ctrl.hiding_active.get()
+                    && !ctrl.layout_edit_mode.get()
+                    && ctrl.macos27_temp_reveal.borrow().is_none()
+                    && !ctrl.config.borrow().macos27.hidden_bundles.is_empty()
+                {
+                    let ctrl_upd = ctrl.clone();
+                    let blk = RcBlock::new(move |_t: std::ptr::NonNull<NSTimer>| {
+                        if ctrl_upd.macos27_temp_reveal.borrow().is_none() {
+                            ctrl_upd.apply_macos27_state(None);
+                        }
+                    });
+                    let _t = unsafe {
+                        NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.8, false, &blk)
+                    };
+                }
+            }
+        }
+
+        #[unsafe(method(onMenuRefreshIcons27:))]
+        fn on_menu_refresh_icons27(&self, _sender: Option<&AnyObject>) {
+            if let Some(ctrl) = self.ivars().controller.borrow().clone() {
+                ctrl.close_ice_bar();
+                let cfg = ctrl.config.borrow().clone();
+                let self_bid = ctrl.self_bundle_id();
+                let assertion_active = ctrl.macos27_assertion.borrow().is_active();
+                let all_items = {
+                    let mut cache = ctrl.macos27_cache.borrow_mut();
+                    let scanned = cache.scan_items(assertion_active);
+                    cache.with_running_hidden_placeholders(scanned, &cfg.macos27)
+                };
+                let part =
+                    macos27::partition_items_macos27(&all_items, &cfg.macos27, &self_bid, None);
+                let mut all_targets = part.visible;
+                all_targets.extend(part.hidden);
+                let updated = ctrl.capture_macos27_items_in_batches(&all_targets, false);
+                cgs::log_line(&format!(
+                    "macos27: manual icon refresh updated {updated}/{} icons",
+                    all_targets.len()
+                ));
             }
         }
 
@@ -1252,6 +2084,7 @@ define_class!(
             if let Some(ctrl) = self.ivars().controller.borrow().clone() {
                 ctrl.close_ice_bar();
                 ctrl.return_temp_shown_now();
+                ctrl.release_macos27_assertion();
             }
             NSApplication::sharedApplication(mtm).terminate(None);
         }
